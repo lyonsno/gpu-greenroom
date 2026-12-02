@@ -324,7 +324,7 @@ def start_feedback(root, adapter):
             try:
                 deliver_feedback(root,adapter)
             except Exception as error:
-                dispatch.atomic_write(root/'job-feedback-health.json',{'error':str(error),'at':time.time()})
+                dispatch.write_background_health(root/'job-feedback-health.json',{'error':str(error),'at':time.time()})
             stop.wait(5)
     threading.Thread(target=work,daemon=True,name='job-feedback').start()
     return stop

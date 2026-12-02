@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import threading
 
-from .dispatch import atomic_write
+from .dispatch import atomic_write, write_background_health
 from .smoke_requests import _digest, _now
 
 
@@ -161,7 +161,7 @@ class SmokeDelivery:
                 try:
                     self.run_once()
                 except Exception as error:
-                    atomic_write(self.directory / 'health.json', {'status': 'failed', 'error': str(error), 'observed_at': _now()})
+                    write_background_health(self.directory / 'health.json', {'status': 'failed', 'error': str(error), 'observed_at': _now()})
                 stop.wait(5)
         thread = threading.Thread(target=work, name='smoke-delivery', daemon=True)
         thread.start()

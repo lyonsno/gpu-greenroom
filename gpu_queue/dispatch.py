@@ -2,6 +2,7 @@
 
 import json
 import hashlib
+import logging
 import math
 import re
 import uuid
@@ -66,6 +67,17 @@ def atomic_write(path, payload):
             os.close(directory)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def write_background_health(path, payload):
+    """A diagnostic write failure must not stop the loop it describes."""
+    try:
+        atomic_write(path, payload)
+    except OSError as error:
+        logging.getLogger(__name__).warning(
+            "Could not record background health at %s: %s (original error: %s)",
+            path, error, payload.get("error"),
+        )
 
 
 def validate(value):

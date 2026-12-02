@@ -263,14 +263,15 @@ def start(root, monitor_url, *, notices=True):
                         with (record_path.parent/'update.lock').open('a') as lock:
                             fcntl.flock(lock,fcntl.LOCK_EX)
                             record = load(record_path)
-                            popups.add(item['id'])
                             if record.get('notice_attempted_at') or record.get('acknowledged_at'):
+                                popups.add(item['id'])
                                 continue
                             # A crash after this receipt is unknown delivery, never an automatic resend.
                             dispatch.atomic_write(record_path,{**record,'notice_attempted_at':time.time()})
+                            popups.add(item['id'])
                         threading.Thread(target=popup,args=(item,),daemon=True,name='runtime-attention-popup').start()
             except Exception as error:
-                dispatch.atomic_write(root/'operator-attention-health.json',{'error':str(error),'at':time.time()})
+                dispatch.write_background_health(root/'operator-attention-health.json',{'error':str(error),'at':time.time()})
             stop.wait(5)
     threading.Thread(target=work,daemon=True,name='operator-attention').start()
     return stop
