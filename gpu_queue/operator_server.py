@@ -39,7 +39,7 @@ dialog{width:480px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);o
 </style>
 </head>
 <body><header><h1>GPU Greenroom</h1><div class="state"><span id="dot" class="dot"></span><span id="queueState">loading</span></div><div class="spacer"></div><button id="pause" title="Pause queue" class="icon">Ⅱ</button><button id="resume" title="Resume queue" class="icon">▶</button><button id="refresh" title="Refresh" class="icon">↻</button></header>
-<main><div id="pauseMeta" class="meta" hidden></div><div id="lease" class="meta" hidden></div><div class="queue-columns"><section id="automaticQueue" class="queue-column" aria-labelledby="automaticHeading"><div class="column-heading"><h2 id="automaticHeading">Automatic work</h2><span id="automaticCount" class="meta"></span></div><div class="toolbar" id="filters"></div><div id="jobs"></div><div id="empty" class="empty" hidden>No jobs in this view.</div></section><div id="operatorQueue" class="queue-column"><section id="smokeRequests" aria-labelledby="smokeHeading"><div class="column-heading smoke-heading"><h2 id="smokeHeading">Operator smokes</h2><button id="refreshSmoke" type="button" class="icon" title="Refresh operator smokes">↻</button><span id="smokeStatus" class="meta" aria-live="polite">Loading</span></div><div id="smokeRequestList"><div class="empty">Loading requests…</div></div></section></div><section id="quickQueue" class="queue-column" aria-labelledby="quickHeading" hidden><div class="column-heading"><h2 id="quickHeading">Quick work</h2><span id="quickCount" class="meta"></span></div><div id="quickJobs"></div></section></div></main><div id="error" class="error"></div>
+<main><div id="pauseMeta" class="meta" hidden></div><div id="lease" class="meta" hidden></div><div id="warmPauses"></div><div class="queue-columns"><section id="automaticQueue" class="queue-column" aria-labelledby="automaticHeading"><div class="column-heading"><h2 id="automaticHeading">Automatic work</h2><span id="automaticCount" class="meta"></span></div><div class="toolbar" id="filters"></div><div id="jobs"></div><div id="empty" class="empty" hidden>No jobs in this view.</div></section><div id="operatorQueue" class="queue-column"><section id="smokeRequests" aria-labelledby="smokeHeading"><div class="column-heading smoke-heading"><h2 id="smokeHeading">Operator smokes</h2><button id="refreshSmoke" type="button" class="icon" title="Refresh operator smokes">↻</button><span id="smokeStatus" class="meta" aria-live="polite">Loading</span></div><div id="smokeRequestList"><div class="empty">Loading requests…</div></div></section></div><section id="quickQueue" class="queue-column" aria-labelledby="quickHeading" hidden><div class="column-heading"><h2 id="quickHeading">Quick work</h2><span id="quickCount" class="meta"></span></div><div id="quickJobs"></div></section></div></main><div id="error" class="error"></div>
 <script>
 const hash=new URLSearchParams(location.hash.slice(1)),bootstrap=globalThis.__GREENROOM_BOOTSTRAP_TOKEN__||'';if(bootstrap){sessionStorage.setItem('greenroom-token',bootstrap)}else if(hash.get('token')){sessionStorage.setItem('greenroom-token',hash.get('token'));history.replaceState(null,'',location.pathname)}const token=sessionStorage.getItem('greenroom-token')||'';let filter='active',last=null;const statuses=['active','recoverable','all','pending','running','done','failed','cancelled'];
 const smokeDrafts=new Map(),smokeParticipation=new Map(),smokeRuns=new Map(),smokeRunVersions=new Map(),smokeRunLoads=new Set(),smokeRunOpen=new Set(),smokeAudio=new Map(),smokeAudioBindings=new Map(),smokeSubmitting=new Set(),smokeAccepted=new Set();let smokeLoadGeneration=0,smokeHasLoaded=false,smokeRefreshUnavailable=false,smokeArrivalHandled=false,smokeFilter='active',lastSmoke=null;
@@ -172,7 +172,7 @@ function jobControls(j){
   return `<span class="meta">${held?(p.phase==='paused'?'Paused':'Pause requested; waiting for checkpoint'):''}</span><button title="${held?'Resume':'Pause'} job" onclick="jobAction('${esc(j.job_id)}','${held?'resume':'pause'}',{allow_bypass:document.getElementById('bypass-${esc(j.job_id)}').checked})" ${disabled}>${held?'▶':'Ⅱ'}</button><label class="meta"><input id="bypass-${esc(j.job_id)}" type="checkbox" ${p.allow_bypass?'checked':''} ${disabled} onchange="${held?`jobAction('${esc(j.job_id)}','pause',{allow_bypass:this.checked})`:''}"> Let queued jobs run while paused</label>`;
 }
 async function jobAction(id,action,extra={}){
-  const job=last?.jobs.find(j=>j.job_id===id);if(!job)return;
+  const job=last?.warm_pauses?.find(j=>j.job_id===id)||last?.jobs.find(j=>j.job_id===id);if(!job)return;
   try{await post('/api/job-action',{job_id:id,request_digest:job.request_digest,expected_status:job.status,expected_started_at:job.started_at??null,action,...extra})}catch(e){err(e.message)}
 }
 function askRequeue(id){
@@ -203,6 +203,23 @@ function render(s){
   if(s.paused&&!p?.epoch)pm.textContent+=' · Legacy pause: epoch not recorded.'+(s.admission_control?' Verify pause ownership and recover through the native queue CLI; browser resume cannot bind this marker.':'');
   const lease=document.querySelector('#lease');lease.hidden=!s.lease;
   lease.textContent=s.lease?`Recorded external owner: ${s.lease.owner} · ${s.lease.effective_route} · ${s.lease.lifecycle_state}`:'';
+  const warm=document.querySelector('#warmPauses');
+  warm.replaceChildren();
+  for(const item of s.warm_pauses||[]){
+    const row=document.createElement('div');row.className='job-actions actions';
+    const label=document.createElement('span');label.className='meta';
+    const phase={running:'Running', 'pause-requested':'Pause requested · finishing current image', paused:'Paused · model resident', lost:'Resident holder unavailable'};
+    label.textContent=item.owner+' · '+phase[item.phase];row.append(label);
+    if(s.job_control&&item.phase!=='lost'){
+      const button=document.createElement('button');
+      const action=item.phase==='running'?'pause':'resume';
+      button.textContent=action==='pause'?'Pause':'Resume';
+      button.disabled=busy||!queueAvailable;
+      button.addEventListener('click',()=>jobAction(item.job_id,action));
+      row.append(button);
+    }
+    warm.append(row);
+  }
   document.querySelector('#filters').innerHTML=statuses.map(x=>`<button class="filter ${s.view===x?'active':''}" data-filter="${x}">${x==='recoverable'?'Restore cancelled':x}</button>`).join('');
   document.querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;load()});
   const smokeJobs=new Set((lastSmoke?.items||[]).map(item=>item.display?.job_id).filter(Boolean));
@@ -566,6 +583,12 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
         dispatch_state={'policy':dispatch.policy(queue_dir),'last_class':dispatch.last_class(queue_dir),'error':classification_error}
     except (ValueError,OSError) as error:
         dispatch_state={'policy':None,'error':str(error)}
+    from .external_admission import warm_controls
+    from .models import ExternalLease
+    warm = warm_controls(
+        queue_dir, dispatch_state['policy'],
+        ExternalLease.from_json(json.dumps(lease_payload)) if lease_payload else None,
+    ) if dispatch_state['policy'] is not None else []
     prepared_root=queue_dir/'continuation-staging'
     dispatch_state['unpublished_continuations']=sorted(path.name for path in prepared_root.iterdir()) if prepared_root.is_dir() else []
     if paused:
@@ -583,6 +606,7 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
         "running_job_ids": running_ids,
         "pause_state": pause,
         "lease": lease_payload,
+        "warm_pauses": warm,
         "dispatch": dispatch_state,
         "jobs": jobs,
     }

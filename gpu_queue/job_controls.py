@@ -12,7 +12,7 @@ import time
 import uuid
 from dataclasses import replace
 
-from . import admission, dispatch, performance_window
+from . import admission, dispatch, external_admission, performance_window
 from .models import JobRequest, JobState, JobStatus
 
 CAPABILITY = 'operator-job-controls.v1'
@@ -82,7 +82,7 @@ def projection(root, path, request, state, config):
     hold = config.get('job_holds', {}).get(path.name)
     predecessor_running = bool(hold and hold.get('parent_job_id')
                                and (root/'running'/hold['parent_job_id']).exists())
-    result = {'supported': request.cooperative_checkpoint is True,
+    result = {'supported': request.cooperative_checkpoint is True or (state.status == JobStatus.PENDING and external_admission.warm_ticket(request)),
               'phase': 'pause-requested' if hold and (state.status == JobStatus.RUNNING or predecessor_running) else
                        'paused' if hold and state.status == JobStatus.PENDING else None,
               'allow_bypass': hold['allow_bypass'] if hold else True,
@@ -183,9 +183,22 @@ def perform(queue, *, job_id, request_digest, expected_status, expected_started_
         updated = {**config, 'schema':SCHEMA}
         holds = dict(config.get('job_holds', {}))
         if action in {'pause','resume'}:
-            if state.status not in {JobStatus.RUNNING, JobStatus.PENDING}:
+            warm = None
+            if state.status == JobStatus.DONE and external_admission.warm_ticket(request):
+                warm = external_admission.warm_control(
+                    queue.queue_dir, request, digest, state, config, queue._refresh_lease_observation_locked(),
+                )
+                if warm is None or warm['phase'] == 'lost':
+                    raise ValueError('warm holder is no longer available; refresh')
+                if action == 'pause' and warm['phase'] == 'paused':
+                    raise ValueError('warm holder is already parked')
+                if action == 'resume' and warm['phase'] == 'running':
+                    raise ValueError('warm holder has no active pause')
+                if not allow_bypass:
+                    raise ValueError('a warm pause releases execution so other queued work can run')
+            if warm is None and state.status not in {JobStatus.RUNNING, JobStatus.PENDING}:
                 raise ValueError('job is no longer running or queued; refresh')
-            if not request.cooperative_checkpoint:
+            if warm is None and not (request.cooperative_checkpoint or external_admission.warm_ticket(request)):
                 raise ValueError('pause unsupported by this job')
             if state.status == JobStatus.RUNNING and CAPABILITY not in state.worker_capabilities:
                 raise ValueError('pause requires an updated worker on this running attempt')
@@ -202,7 +215,7 @@ def perform(queue, *, job_id, request_digest, expected_status, expected_started_
                     else:
                         holds[successor] = {**inherited, 'allow_bypass':allow_bypass}
             updated['job_holds'] = holds
-            result = {'job_id':job_id, 'status': 'pause-requested' if action=='pause' and state.status==JobStatus.RUNNING
+            result = {'job_id':job_id, 'status': 'pause-requested' if action=='pause' and (state.status==JobStatus.RUNNING or warm)
                       else 'paused' if action=='pause' else 'resumed'}
         else:
             prior = config.get('job_restores', {}).get(job_id)

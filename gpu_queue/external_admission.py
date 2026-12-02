@@ -6,8 +6,10 @@ The done receipt concerns admission, never completion of the external workload.
 """
 
 import fcntl
+import hashlib
 import json
 import math
+import os
 import re
 import time
 
@@ -15,6 +17,7 @@ from . import dispatch
 from .models import ExternalLease, JobRequest, JobState, JobStatus, LeaseStatus
 
 JOB_TYPE = "external-lease-admission"
+WARM_PAUSE_REASON = "checkpoint fenced; external model parked"
 # Intentionally absent from every worker's advertised capabilities. This also
 # keeps existing capability-aware workers from consuming a client's ticket.
 CLIENT_CAPABILITY = "client-claimed-external-lease.v1"
@@ -84,9 +87,13 @@ def _finish(queue, request, lease):
     queue._move_job(directory, "done")
 
 
-def queued_claim(queue, *, lease_id, **identity):
+def queued_claim(queue, *, lease_id, warm_pause=False, **identity):
     """Idempotently enqueue and attempt admission without waiting in the CLI."""
     job_id = _identity(lease_id)
+    if type(warm_pause) is not bool:
+        raise ValueError("warm_pause must be a boolean")
+    if warm_pause and (not identity.get("supports_checkpoints") or not identity.get("process_group")):
+        raise ValueError("warm pause needs checkpoint support and an observable process group")
     for field in ("owner", "agent_id", "repo_root", "effective_route", "backend", "device", "profile"):
         if not isinstance(identity.get(field), str) or not identity[field].strip():
             raise ValueError(f"queued admission needs {field}")
@@ -95,9 +102,12 @@ def queued_claim(queue, *, lease_id, **identity):
         raise ValueError("lease TTL must be positive and finite")
     with queue._coordination_lock():
         _assert_admission_identity_locked(queue, lease_id, job_id)
+    external = {"lease_id": lease_id, **identity}
+    if warm_pause:
+        external["warm_pause"] = True
     request = JobRequest(job_type=JOB_TYPE, input_path="", job_id=job_id,
         agent_id=identity["agent_id"], repo_root=identity["repo_root"], route_identity=identity["effective_route"],
-        params={"external_lease": {"lease_id": lease_id, **identity}}, service_class="normal",
+        params={"external_lease": external}, service_class="normal",
         required_worker_capabilities=[CLIENT_CAPABILITY])
     directory = queue.submit(request)
     request = JobRequest.from_json((directory / "request.json").read_text())
@@ -203,3 +213,87 @@ normal lease release requires the caller's positive settlement evidence.
     if held:
         queue.release_lease(lease_id, released_by="admission-client", reason="request withdrawn before external execution")
     return {"status": "cancelled", "jobId": job_id}
+
+
+def warm_ticket(request):
+    return request.job_type == JOB_TYPE and request.params.get("external_lease", {}).get("warm_pause") is True
+
+
+def warm_control(root, request, digest, state, config, current):
+    """Project a live or parked external lease from its completed admission ticket."""
+    if state.status != JobStatus.DONE or not warm_ticket(request):
+        return None
+    lease_id = request.params["external_lease"]["lease_id"]
+    if request.job_id != _identity(lease_id):
+        return None
+    if current is not None and current.lease_id == lease_id:
+        lease = current
+    else:
+        history = root / "leases" / "history" / (hashlib.sha256(lease_id.encode()).hexdigest() + ".json")
+        try:
+            lease = ExternalLease.from_json(history.read_text())
+        except FileNotFoundError:
+            return None
+    if (lease.lease_id != lease_id or lease.admission_job_id != request.job_id
+            or lease.claimed_at != state.started_at):
+        return None
+    hold = config.get("job_holds", {}).get(request.job_id)
+    if hold and hold["request_digest"] != digest:
+        raise ValueError("warm pause request identity changed")
+    if current is lease and lease.lifecycle_state == LeaseStatus.ACTIVE:
+        phase = "pause-requested" if hold else "running"
+    elif hold and lease.release_reason == WARM_PAUSE_REASON and lease.released_at is not None:
+        phase = "paused"
+    elif hold and lease.lifecycle_state == LeaseStatus.OWNERSHIP_UNKNOWN:
+        phase = "lost"
+    else:
+        return None
+    from .queue import GPUQueue
+
+    if phase != "lost":
+        try:
+            same_group = os.getpgid(lease.pid) == lease.process_group
+        except (OSError, TypeError):
+            same_group = False
+        if not same_group or not lease.process_start_identity or GPUQueue._process_start_identity(lease.pid) != lease.process_start_identity:
+            phase = "lost"
+    return {
+        "job_id": request.job_id, "lease_id": lease_id, "request_digest": digest,
+        "status": state.status.value, "started_at": state.started_at, "phase": phase,
+        "owner": lease.owner, "route": lease.effective_route,
+    }
+
+
+def warm_controls(root, config, current):
+    ids = set(config.get("job_holds", {}))
+    if current and current.admission_job_id:
+        ids.add(current.admission_job_id)
+    controls = []
+    for job_id in sorted(j for j in ids if j.startswith("external-")):
+        path = root / "done" / job_id
+        try:
+            raw, digest = dispatch.read_request(path / "request.json")
+            state = JobState.from_json((path / "status.json").read_text())
+        except FileNotFoundError:
+            continue
+        request = JobRequest.from_json(json.dumps(raw))
+        if request.job_id != job_id or state.job_id != job_id:
+            raise ValueError("warm admission ticket identity changed")
+        control = warm_control(root, request, digest, state, config, current)
+        if control:
+            controls.append(control)
+    return controls
+
+
+def warm_pause_requested(queue, lease_id):
+    """Read the exact operator hold for an admitted external warm segment."""
+    job_id = _identity(lease_id)
+    with queue._coordination_lock():
+        config = dispatch.policy(queue.queue_dir)
+        hold = config.get("job_holds", {}).get(job_id)
+        if hold:
+            raw, digest = dispatch.read_request(queue.queue_dir / "done" / job_id / "request.json")
+            if (hold["request_digest"] != digest or raw["job_id"] != job_id
+                    or raw.get("params", {}).get("external_lease", {}).get("warm_pause") is not True):
+                raise ValueError("warm pause request identity changed")
+        return hold is not None

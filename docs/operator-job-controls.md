@@ -61,3 +61,19 @@ stale, malformed, future-dated and other-attempt records degrade to Unknown.
 The countdown refreshes with normal queue snapshots. Old producers continue to
 work but cannot report a number until they adopt this optional hook and library.
 No historical whole-job duration is silently substituted for checkpoint time.
+
+## Warm external leases
+
+An external producer can opt in through
+`gpu_queue.external_admission.queued_claim(..., warm_pause=True)`. It must bind
+the lease to its live holder PID and process group. Greenroom exposes **Pause**
+on that resident producer after admission. The admission ticket's historical
+receipt still describes admission.
+
+The producer observes the hold through `warm_pause_requested`. At its
+checkpoint it fences device work, saves the next work unit and releases the
+lease using `WARM_PAUSE_REASON`. The monitor shows **Paused · model resident**
+once the lease release is recorded and the holder is still observable.
+Other jobs may run during the pause. **Resume** clears the hold. The producer
+then queues a fresh external admission and waits for a new lease before
+submitting device work. An unobservable resident holder is shown as unavailable.

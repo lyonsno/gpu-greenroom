@@ -311,3 +311,71 @@ def test_missing_request_is_unverified_not_a_broken_monitor(tmp_path):
     assert row['job_id']==path.name
     assert row['job_control_error']
     assert not row.get('requeue_available')
+
+
+def warm_claim(queue, lease_id, *, warm_pause=True):
+    import os
+    from gpu_queue.external_admission import queued_claim
+
+    return queued_claim(
+        queue, lease_id=lease_id, warm_pause=warm_pause, owner='fixture FLUX', agent_id='fixture-owner',
+        repo_root=str(queue.queue_dir), effective_route='fixture.webgpu',
+        backend='webgpu', device='fixture', profile='fixture',
+        supports_checkpoints=True, interruptible=False, pid=os.getpid(), process_group=os.getpgrp(),
+    )
+
+
+def test_warm_pause_releases_while_holder_lives_and_resume_queues_fresh_ticket(tmp_path):
+    from gpu_queue import external_admission
+
+    q = GPUQueue(tmp_path)
+    granted = warm_claim(q, 'warm-first')
+    path = tmp_path / 'done' / granted['jobId']
+    original = (path / 'receipt.json').read_bytes()
+    assert queue_snapshot(q, view='running')['warm_pauses'][0]['phase'] == 'running'
+    assert act(q, path, 'pause')['status'] == 'pause-requested'
+    assert external_admission.warm_pause_requested(q, 'warm-first')
+    assert queue_snapshot(q)['warm_pauses'][0]['phase'] == 'pause-requested'
+    other = job(q, at=2)
+    assert not q.run_one({})
+    q.release_lease('warm-first', released_by='fixture-owner', reason=external_admission.WARM_PAUSE_REASON)
+    assert queue_snapshot(q, view='running')['warm_pauses'][0]['phase'] == 'paused'
+    assert q.run_one({})
+    assert q.get_job(other.name).status == JobStatus.DONE
+    # Another browser can replace current. The original lease history still
+    # binds the warm Pause state to the admitted holder and immutable ticket.
+    other_browser = warm_claim(q, 'ordinary-between', warm_pause=False)
+    assert other_browser['status'] == 'held'
+    assert queue_snapshot(q, view='running')['warm_pauses'][0]['phase'] == 'paused'
+    assert act(q, path, 'resume')['status'] == 'resumed'
+    q.release_lease('ordinary-between', released_by='fixture-owner', reason='finished')
+    assert not external_admission.warm_pause_requested(q, 'warm-first')
+    assert queue_snapshot(q)['warm_pauses'] == []
+
+    next_other = job(q, at=3)
+    waiting = warm_claim(q, 'warm-next')
+    assert waiting['status'] == 'waiting' and waiting['ahead'] == [next_other.name]
+    assert q.run_one({})
+    assert warm_claim(q, 'warm-next')['status'] == 'held'
+    assert q.lease_status().pid == __import__('os').getpid()
+    assert (path / 'receipt.json').read_bytes() == original
+
+
+def test_old_or_lost_external_holder_cannot_resume_as_warm(tmp_path, monkeypatch):
+    from gpu_queue import external_admission
+
+    q = GPUQueue(tmp_path)
+    old = warm_claim(q, 'ordinary', warm_pause=False)
+    assert queue_snapshot(q)['warm_pauses'] == []
+    with pytest.raises(ValueError, match='no longer running'):
+        act(q, tmp_path / 'done' / old['jobId'], 'pause')
+    q.release_lease('ordinary', released_by='fixture-owner', reason='finished')
+
+    selected = warm_claim(q, 'warm-lost')
+    path = tmp_path / 'done' / selected['jobId']
+    act(q, path, 'pause')
+    q.release_lease('warm-lost', released_by='fixture-owner', reason=external_admission.WARM_PAUSE_REASON)
+    monkeypatch.setattr(GPUQueue, '_process_start_identity', staticmethod(lambda _: 'other process'))
+    assert queue_snapshot(q)['warm_pauses'][0]['phase'] == 'lost'
+    with pytest.raises(ValueError, match='warm holder'):
+        act(q, path, 'resume')
