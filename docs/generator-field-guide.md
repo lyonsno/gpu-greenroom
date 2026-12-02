@@ -90,9 +90,11 @@ When the position of an opening, bearing or free edge matters and its final shap
 | --- | --- |
 | Can two sections suggest a body? | Two isolated rings on a basalt nozzle became prominent openings. With softened rings and a faint axial bridge, the housing extended along the bridge toward the rear coupling. On a piston, isolated sections could become washers. Softly connected sections produced a barrel and thinner rod, sometimes with a visible gap at the mount. |
 | Can a mark belong to the same surface as another mark? | Four kiln sketches held the front mouth fixed and varied the rear arc and connecting fill. On each identical input, changing “runs from the wide refractory mouth to the taller narrow rear housing” to a one-piece pressed cowl that “flares around the firebrick mouth and draws together over a rounded rear shoulder” removed the rectangular chimney. The rear cue could become a rib or the curved end of the shell. The wording changed material and construction as well as verbs. |
-| Does following a mark establish which part moved? | In a forked canopy sketch, faint branches meeting a shared heel became the sides of a triangular opening. Extending one tip stretched its lip. The generated part occupied the indicated span but supplied a different connection than the intended pair of tines. |
+| Does following a mark preserve its intended part? | A common heel at the right of the drawing was meant to carry two free tips, one upper-left and one lower-left. We shifted only the lower tip 55 pixels left. The prompt named a kiln component and left its shape open. With faint fill, both outputs enclosed a triangular recess, with a longer lip in the extended version. This pair demonstrates a change in reach. It leaves the proposed control over two separate tips unproven. |
 
 ![Four matched conditioning inputs above the two kiln outputs for each input, with both exact prompts printed at the top.](assets/flux3-kiln-cross-sections.jpg)
+
+[Read the four fork sketches and outputs side by side, with the intended tips labeled.](assets/flux3-fork-landmarks.jpg)
 
 To test a proposed control, hold the seed and prompt fixed, move one landmark, and compare the fixed end, the moved end and the material between them. Repeat that pair with a faint connecting surface if the identity of the part is ambiguous. To test the words, reuse the **exact conditioning bytes** across prompts. Record what each mark became in the output: a boundary, a rib, a hole, a separate fitting, or an edge of the intended part. A visible gap at a piston mount matters even when the cylinder looks convincing.
 
@@ -116,14 +118,9 @@ change the interpretation only consumes compute and creates false rigor.
 
 ## TRELLIS.2 and Stable Fast 3D
 
-Treat TRELLIS.2 and Stable Fast 3D as source-dependent competitors. Neither is
-the universal default winner:
+Use **TRELLIS.2 by default** for image-to-3D asset work. In our use of Stable Fast 3D (SF3D), meshes that look plausible from the input viewpoint often reveal a slant or deformation along the viewing direction when turned. On more complex subjects, relief and small forms frequently soften or merge enough to make the mesh unusable.
 
-- TRELLIS.2 often preserves sharper geometry on current creature sources;
-- Stable Fast 3D can produce stronger textures and can occasionally produce the
-  more useful geometry;
-- compare both on the exact same admitted source whenever the reconstruction
-  choice matters.
+We use SF3D rarely. A simple, familiar shape that it reconstructs reliably can still justify a run. If considering such a result, turn it to profile and three-quarter rear views and check the silhouette and depth against the intended form. Reserve matched runs on both systems for a specific comparison that will change an asset decision.
 
 TRELLIS.2 is sensitive to projected view and source lighting. Deliberate camera
 or lighting variants can be useful assays, but label them as distinct source
