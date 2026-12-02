@@ -264,6 +264,7 @@ def test_monitor_native_prompt_observes_the_exact_shared_answer(tmp_path, monkey
 @pytest.mark.parametrize('flags, reply', [(0, False), (1, True), (3, None), (9, None)])
 def test_parked_native_dialog_only_cancels_on_explicit_cancel(monkeypatch, flags, reply):
     cf = Mock()
+    cf.CFStringCreateWithCString.return_value = 10
     def response(*args):
         args[-1]._obj.value = flags
         return 0
