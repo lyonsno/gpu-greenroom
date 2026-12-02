@@ -127,9 +127,11 @@ def yield_if_requested(*,save_checkpoint,quiesce,continuation,on_submitted=None)
         return False
     if list(queue.control_receipts_dir.glob('*-'+request.job_id+'-signal-*.json')):
         return False
-    config=dispatch.policy(queue.queue_dir)
-    pending=dispatch.pending_order(queue.queue_dir,config)
-    pending_request, pending_digest = dispatch.read_request(pending[0]/'request.json') if pending else (None, None)
+    from .performance_admission import ordered
+    with queue._coordination_lock():
+        config=dispatch.policy(queue.queue_dir)
+        pending=ordered(queue.queue_dir,config)
+        pending_request, pending_digest = dispatch.read_request(pending[0][0]/'request.json') if pending else (None, None)
     quick_waiting=bool(pending and dispatch.classify(pending_request,config,request_digest=pending_digest,queue_dir=queue.queue_dir)[0]=='quick')
     hold = config.get('job_holds', {}).get(request.job_id)
     if hold and hold['request_digest'] != hashlib.sha256((job/'request.json').read_bytes()).hexdigest():

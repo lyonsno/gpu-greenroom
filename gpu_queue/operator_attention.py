@@ -10,9 +10,10 @@ import re
 import shlex
 import threading
 import time
+import uuid
 from urllib.parse import urlparse
 
-from . import dispatch, performance_window
+from . import dispatch, performance_admission, performance_window
 
 SCHEMA = 'gpu-greenroom.operator-attention.v1'
 FRESH_SECONDS = 15
@@ -133,13 +134,24 @@ def snapshot(root, state, monitor_url, *, now=None):
                               'kind':'unverified','status':'unverified','title':'Job state unverified',
                               'summary':'; '.join(diagnostics),'target_url':monitor_url+'#job-'+row['job_id']})
                 continue
-            if row.get('status') != 'running' or not row.get('consistent') or not row.get('request_digest'):
+            if not row.get('consistent') or not row.get('request_digest'):
                 continue
             job_id = row['job_id']
             perf = row.get('performance_window')
             base = {'job_id':job_id,'agent_id':row.get('agent_id'),
                     'target_url':monitor_url+'#job-'+job_id}
-            if perf and perf.get('status') == 'waiting':
+            offer = row.get('performance_offer') or {}
+            if row.get('status') == 'pending' and offer.get('status') == 'waiting':
+                attempt = offer['attempt_id']
+                items.append({**base,'id':'performance-offer-'+attempt,'title':'Confirm performance window',
+                    'summary':row.get('performance_window_reason'), 'route':row.get('requested_route'),
+                    'kind':'performance-confirmation','status':'waiting','attempt_id':attempt,
+                    'request_digest':row['request_digest'],'decision_protocol':'parked.v1',
+                    'offered_at':offer['offered_at'],'web_action':True})
+                continue
+            if row.get('status') != 'running':
+                continue
+            if perf and perf.get('status') == 'waiting' and perf.get('decision_protocol') != 'parked.v1':
                 # Older runners cannot consume a web decision. Still surface their wait honestly.
                 items.append({**base,'id':'performance-'+job_id,'title':'Confirm performance window',
                               'summary':row.get('performance_window_reason'), 'kind':'performance-confirmation',
@@ -234,6 +246,7 @@ def acknowledge(root, item_id):
 def start(root, monitor_url, *, notices=True):
     """One inexpensive service loop, also running while every browser is closed."""
     from .operator_server import queue_snapshot
+    from .queue import GPUQueue
     root = Path(root)
     stop = threading.Event()
     popups = set()
@@ -252,7 +265,40 @@ def start(root, monitor_url, *, notices=True):
                 subprocess.run(['open',item['target_url']],check=True)
         except Exception as error:
             dispatch.atomic_write(path.with_suffix('.notice.json'),{'error':str(error),'at':time.time()})
+    def parked_popup(item):
+        path = root/'pending'/item['job_id']
+        marker = root/'operator-attention'/(item['id']+'.notice.json')
+
+        def settled():
+            if stop.is_set() or dispatch.policy(root)['schema'] != dispatch.PERFORMANCE_SCHEMA:
+                return True
+            offer = performance_admission.read_offer(path)
+            return (not offer or offer['attempt_id'] != item['attempt_id']
+                    or offer['request_digest'] != item['request_digest'] or 'decision' in offer)
+
+        message = None
+        try:
+            while not settled():
+                reply = performance_window._native_prompt({
+                    'job_id':item['job_id'],'owner':item.get('agent_id'),'route':item.get('route') or 'Measurement',
+                    'reason':item['summary'],'parked':True}, message, check_answer=settled)
+                if reply is None or settled():
+                    return
+                defer = isinstance(reply, dict) and 'defer_minutes' in reply
+                try:
+                    performance_admission.answer(GPUQueue(root), job_id=item['job_id'],
+                        request_digest=item['request_digest'], attempt_id=item['attempt_id'],
+                        request_id=uuid.uuid4().hex, source='native',
+                        action='defer' if defer else 'start' if reply is True else 'cancel',
+                        defer_minutes=reply['defer_minutes'] if defer else 5)
+                except ValueError as error:
+                    message = str(error)
+                    continue
+                return
+        except Exception as error:
+            dispatch.write_background_health(marker,{'error':str(error),'at':time.time()})
     def work():
+        parked_dialog = None
         while not stop.is_set():
             try:
                 value = snapshot(root,queue_snapshot(root,'active',read_only=True),monitor_url)
@@ -270,6 +316,21 @@ def start(root, monitor_url, *, notices=True):
                             dispatch.atomic_write(record_path,{**record,'notice_attempted_at':time.time()})
                             popups.add(item['id'])
                         threading.Thread(target=popup,args=(item,),daemon=True,name='runtime-attention-popup').start()
+                if notices and (parked_dialog is None or not parked_dialog.is_alive()):
+                    waiting = sorted((item for item in value['items']
+                                      if item.get('decision_protocol') == 'parked.v1'),
+                                     key=lambda item: (item['offered_at'],item['id']))
+                    for item in waiting:
+                        marker = root/'operator-attention'/(item['id']+'.notice.json')
+                        with (marker.parent/'update.lock').open('a') as lock:
+                            fcntl.flock(lock,fcntl.LOCK_EX)
+                            if marker.exists():
+                                continue
+                            dispatch.atomic_write(marker,{'notice_attempted_at':time.time()})
+                        parked_dialog = threading.Thread(target=parked_popup,args=(item,),
+                            daemon=True,name='parked-performance-prompt')
+                        parked_dialog.start()
+                        break
             except Exception as error:
                 dispatch.write_background_health(root/'operator-attention-health.json',{'error':str(error),'at':time.time()})
             stop.wait(5)

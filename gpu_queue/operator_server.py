@@ -92,8 +92,11 @@ function renderAttention(){
   host.hidden=fresh&&items.length===0;
   host.innerHTML='<h2>'+(!fresh?'Operator attention unavailable or stale':'Needs you · '+items.filter(i=>i.status==='waiting').length)+'</h2>'+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+items.map(item=>{
     const job=last?.jobs.find(j=>j.job_id===item.job_id),p=job?.performance_window;
-    const usable=!disabled&&item.web_action&&job?.status==='running'&&p?.attempt_id===item.attempt_id;
-    const controls=item.kind==='performance-confirmation'?(item.web_action?`<p>Quit Chrome or stop competing GPU activity before starting this measurement.</p><div class="attention-actions"><button data-performance="start" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>▶ Start measurement</button><label>Remind in <input type="number" min="0.01" step="any" value="${esc(attentionDelays.get(item.id)||5)}" data-delay="${esc(item.id)}" aria-label="Reminder minutes"> minutes</label><button data-performance="defer" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Remind me later</button><button data-performance="cancel" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Cancel run</button></div>`:'<p class="meta">This running attempt predates shared web decisions. Answer its native prompt; an updated worker is required for web response.</p>'):item.kind==='runtime-overrun'?`<p class="meta">Owner message: ${esc(item.owner_delivery)}${item.owner_report?' · Owner reports: '+esc(item.owner_report.note):''}</p><div class="attention-actions">${item.status==='waiting'?`<button data-watch="${esc(item.id)}" ${disabled?'disabled':''}>Keep watching · dismiss popup</button>`:'<span class="meta">Watching; job remains running</span>'}${job?.pause_control?.supported?`<button data-attention-pause="${esc(item.job_id)}" ${disabled?'disabled':''}>Ⅱ Request safe pause</button>`:'<span class="meta">Pause unsupported; see job controls to contact owner</span>'}</div>`:'';
+    const parked=item.decision_protocol==='parked.v1';
+    const usable=!disabled&&item.web_action&&(parked
+      ? job?.status==='pending'&&job.performance_offer?.status==='waiting'&&job.performance_offer.attempt_id===item.attempt_id&&job.request_digest===item.request_digest
+      : job?.status==='running'&&p?.attempt_id===item.attempt_id);
+    const controls=item.kind==='performance-confirmation'?(item.web_action?`<p>Quit Chrome or stop competing GPU activity before confirming this measurement.</p><div class="attention-actions"><button data-performance="start" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>▶ ${parked?'Confirm for next slot':'Start measurement'}</button><label>Remind in <input type="number" min="0.01" step="any" value="${esc(attentionDelays.get(item.id)||5)}" data-delay="${esc(item.id)}" aria-label="Reminder minutes"> minutes</label><button data-performance="defer" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Remind me later</button><button data-performance="cancel" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Cancel run</button></div>`:'<p class="meta">This running attempt predates shared web decisions. Answer its native prompt; an updated worker is required for web response.</p>'):item.kind==='runtime-overrun'?`<p class="meta">Owner message: ${esc(item.owner_delivery)}${item.owner_report?' · Owner reports: '+esc(item.owner_report.note):''}</p><div class="attention-actions">${item.status==='waiting'?`<button data-watch="${esc(item.id)}" ${disabled?'disabled':''}>Keep watching · dismiss popup</button>`:'<span class="meta">Watching; job remains running</span>'}${job?.pause_control?.supported?`<button data-attention-pause="${esc(item.job_id)}" ${disabled?'disabled':''}>Ⅱ Request safe pause</button>`:'<span class="meta">Pause unsupported; see job controls to contact owner</span>'}</div>`:'';
     return `<article id="attention-${esc(item.id)}"><strong>${esc(item.title)}</strong>${item.agent_id?'<div class="meta">'+esc(document.body.dataset.identityLabel||'Agent')+': '+esc(item.agent_id)+' · '+esc(item.job_id)+'</div>':''}<p>${esc(item.summary||'')}</p>${controls}<div class="attention-actions"><a href="${esc(item.target_url)}">${item.kind==='smoke'?'Open request':'View job and controls'}</a></div></article>`;
   }).join('');
   host.querySelectorAll('[data-delay]').forEach(n=>n.oninput=()=>attentionDelays.set(n.dataset.delay,n.value));
@@ -107,7 +110,10 @@ async function answerPerformance(id,action){
   const job=last?.jobs.find(j=>j.job_id===id),item=attention.items.find(i=>i.job_id===id&&i.kind==='performance-confirmation');
   if(!job||!item)return;
   const minutes=Number(attentionDelays.get(item.id)||5);if(action==='defer'&&(!Number.isFinite(minutes)||minutes<=0)){err('Choose a positive reminder delay');return}
-  try{await post('/api/performance-decision',{job_id:id,request_digest:job.request_digest,expected_started_at:job.started_at,attempt_id:item.attempt_id,action,defer_minutes:minutes});await loadAttention()}catch(e){err(e.message)}
+  const answer={job_id:id,request_digest:job.request_digest,attempt_id:item.attempt_id,action,defer_minutes:minutes};
+  const parked=item.decision_protocol==='parked.v1';
+  if(parked&&(!job.performance_offer||job.performance_offer.attempt_id!==item.attempt_id||job.request_digest!==item.request_digest))return;
+  try{await post(parked?'/api/performance-offer':'/api/performance-decision',parked?answer:{...answer,expected_started_at:job.started_at});await loadAttention()}catch(e){err(e.message)}
 }
 async function pauseAttention(id,itemId){
   if(!attentionFresh()||!queueAvailable||busy||!itemId)return;
@@ -231,7 +237,9 @@ function performanceWindow(j){
   if(!j.performance_window_reason)return '';
   const p=j.performance_window,labels={waiting:'Waiting for your confirmation',confirmed:'Confirmed; command not started',running:'Measuring',complete:'Command finished',cancelled:'Cancelled before command',failed:'Failed',interrupted:'Interrupted',unverified:'Unverified'};
   const deferred=j.status==='deferred'&&j.performance_deferral;
-  const phase=j.status==='cancelled'?'Cancelled':j.performance_window_error?'Unverified: '+j.performance_window_error:deferred?'Reminder after '+new Date(deferred.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed':p?.status==='deferred'?'Awaiting fresh confirmation':p?(labels[j.performance_window_effective_status||p.status]+(j.performance_window_effective_status==='interrupted'?' · '+(j.failure_phase||j.status):'')):'Confirmation required at dispatch';
+  const offer=j.status==='pending'&&j.performance_offer;
+  const parkedPhase=offer&&({waiting:'Waiting for your confirmation · Not holding the GPU',start:'Confirmed for next slot',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status];
+  const phase=j.status==='cancelled'?'Cancelled':j.performance_window_error?'Unverified: '+j.performance_window_error:parkedPhase|| (deferred?'Reminder after '+new Date(deferred.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed':p?.status==='deferred'?'Awaiting fresh confirmation':p?(labels[j.performance_window_effective_status||p.status]+(j.performance_window_effective_status==='interrupted'?' · '+(j.failure_phase||j.status):'')):'Confirmation required at dispatch');
   return '<div class="meta"><strong>Performance measurement: '+esc(phase)+'</strong><br>'+esc(j.performance_window_reason)+(p?'<br>Operator wait: '+duration(p.operator_wait_seconds)+' · Command wall: '+duration(p.command_wall_seconds):'')+'</div>';
 }
 function renderLease(s){
@@ -435,6 +443,7 @@ document.querySelector('#pause').onclick=()=>post('/api/pause',{requested_by:'op
 
 
 def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool = False) -> dict:
+    from . import performance_admission
     read_only = read_only or isinstance(queue, Path)
     queue_dir = queue if isinstance(queue, Path) else queue.queue_dir
     statuses = ("pending", "deferred", "running", "done", "failed", "cancelled")
@@ -452,7 +461,7 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
     jobs = []
     try:
         config = dispatch.policy(queue_dir)
-        positions = {path.name: index + 1 for index, path in enumerate(dispatch.pending_order(queue_dir, config))}
+        positions = {path.name: index + 1 for index, (path, _) in enumerate(performance_admission.ordered(queue_dir, config))}
         classification_error = None
     except (OSError, ValueError, KeyError, TypeError) as error:
         config, positions, classification_error = None, {}, str(error)
@@ -535,6 +544,13 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
                         row['runtime_hint_error'] = str(error)
                 row['performance_window_reason'] = request.get('performance_window')
                 if request.get('performance_window') is not None:
+                    if config and config['schema'] == dispatch.PERFORMANCE_SCHEMA and consistent:
+                        try:
+                            if declared_status in {'pending', 'cancelled'}:
+                                row['performance_offer'] = performance_admission.offer_projection(
+                                    queue_dir, job_dir, config, digest=digest)
+                        except (OSError, ValueError, KeyError, TypeError) as error:
+                            row['performance_window_error'] = str(error)
                     try:
                         from .performance_window import read_receipt
                         parsed_request = JobRequest.from_json(json.dumps(request))
@@ -550,7 +566,9 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
                             'interrupted' if declared_status in {'done', 'failed', 'cancelled'}
                             and reported in {'waiting', 'confirmed', 'running'} else reported)
                     except FileNotFoundError:
-                        if declared_status != 'pending':
+                        if declared_status != 'pending' and not (
+                            declared_status == 'cancelled' and (row.get('performance_offer') or {}).get('status') == 'cancel'
+                        ):
                             row['performance_window_error'] = 'Confirmation receipt missing'
                     except (OSError, ValueError, KeyError, TypeError) as error:
                         row['performance_window_error'] = str(error)
@@ -876,7 +894,7 @@ def make_handler(queue: GPUQueue | Path, token: str, *, read_only: bool = False,
                 self._json(HTTPStatus.FORBIDDEN, {"error": "read_only_monitor"})
                 return
             smoke_route = self._is_smoke_post_path(path)
-            if path in {'/api/performance-decision','/api/attention-acknowledge'}:
+            if path in {'/api/performance-decision','/api/performance-offer','/api/attention-acknowledge'}:
                 if not local_operator or not job_control:
                     self._json(HTTPStatus.FORBIDDEN,{'error':'local_operator_job_controls_required'})
                     return
@@ -888,6 +906,11 @@ def make_handler(queue: GPUQueue | Path, token: str, *, read_only: bool = False,
                         if set(body) != {'item_id','request_id'}:
                             raise ValueError('attention acknowledgement requires exact item identity')
                         result = acknowledge(root,body['item_id'])
+                    elif path == '/api/performance-offer':
+                        from .performance_admission import answer
+                        if set(body) != {'job_id','request_digest','attempt_id','request_id','action','defer_minutes'}:
+                            raise ValueError('performance offer answer requires exact job and attempt identity')
+                        result = answer(GPUQueue(root), source='operator-console', **body)
                     else:
                         from .performance_window import decide,decision,read_receipt
                         if set(body) != {'job_id','request_digest','expected_started_at','attempt_id',

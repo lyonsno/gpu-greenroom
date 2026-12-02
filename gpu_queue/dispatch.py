@@ -21,6 +21,8 @@ HISTORY_SCHEMA = 'gpu-greenroom.dispatch-policy.v3'
 HISTORY_CAPABILITY = 'runtime-profile.v1'
 HINT_SCHEMA = 'gpu-greenroom.dispatch-policy.v4'
 CONTROL_SCHEMA = 'gpu-greenroom.dispatch-policy.v5'
+PERFORMANCE_SCHEMA = 'gpu-greenroom.dispatch-policy.v6'
+CONTROL_SCHEMAS = (CONTROL_SCHEMA, PERFORMANCE_SCHEMA)
 
 
 def validate_override(value):
@@ -81,7 +83,7 @@ def write_background_health(path, payload):
 
 
 def validate(value):
-    if not isinstance(value,dict) or value.get('schema') not in (SCHEMA, OVERRIDE_SCHEMA,HISTORY_SCHEMA,HINT_SCHEMA,CONTROL_SCHEMA) or not isinstance(value.get('mode'),str) or value['mode'] not in {'fifo','two-class'}:
+    if not isinstance(value,dict) or value.get('schema') not in (SCHEMA, OVERRIDE_SCHEMA,HISTORY_SCHEMA,HINT_SCHEMA,*CONTROL_SCHEMAS) or not isinstance(value.get('mode'),str) or value['mode'] not in {'fifo','two-class'}:
         raise ValueError('invalid dispatch policy schema or mode')
     for key in ('quick_job_types','quick_routes'):
         rules=value.get(key,{})
@@ -91,7 +93,7 @@ def validate(value):
     overrides, receipts = value.get('job_overrides', {}), value.get('action_receipts', {})
     history = value.get('runtime_history')
     if history is not None:
-        if value['schema'] not in (HISTORY_SCHEMA,HINT_SCHEMA,CONTROL_SCHEMA) or not isinstance(history,dict):
+        if value['schema'] not in (HISTORY_SCHEMA,HINT_SCHEMA,*CONTROL_SCHEMAS) or not isinstance(history,dict):
             raise ValueError('runtime history requires v3 dispatch policy')
         if not isinstance(history.get('index'),str) or not Path(history['index']).is_absolute() or not isinstance(history.get('profiles'),dict):
             raise ValueError('runtime history requires an absolute index and explicit profiles')
@@ -104,14 +106,14 @@ def validate(value):
                 raise ValueError('runtime history rule requires samples, threshold and evidence')
     hints = value.get('producer_hints')
     if hints is not None:
-        if value['schema'] not in (HINT_SCHEMA,CONTROL_SCHEMA):
+        if value['schema'] not in (HINT_SCHEMA,*CONTROL_SCHEMAS):
             raise ValueError('producer_hints require v4 dispatch policy')
         if (not isinstance(hints,dict) or type(hints.get('max_seconds')) not in (int,float)
                 or not math.isfinite(hints['max_seconds']) or hints['max_seconds'] <= 0):
             raise ValueError('producer_hints require a positive finite max_seconds')
     from .job_controls import validate_controls
     validate_controls(value)
-    if any(value.get(k) for k in ('job_holds','job_positions','job_actions','job_restores')) and value['schema'] != CONTROL_SCHEMA:
+    if any(value.get(k) for k in ('job_holds','job_positions','job_actions','job_restores')) and value['schema'] not in CONTROL_SCHEMAS:
         raise ValueError('job controls require v5 policy')
     if value['schema'] == SCHEMA and (overrides or receipts):
         raise ValueError('dispatch overrides require v2 policy and worker capability')
@@ -181,13 +183,13 @@ def last_class(root):
     return value['last_class']
 
 
-def pending_order(root, config=None):
+def pending_order(root, config=None, *, eligible=None):
     root=Path(root)
     config=config or policy(root)
     rows=[]
     directory=root/'pending'
     for path in directory.iterdir() if directory.is_dir() else ():
-        if (path/'status.json').is_file():
+        if (eligible is None or path in eligible) and (path/'status.json').is_file():
             state=JobState.from_json((path/'status.json').read_text())
             if state.job_id!=path.name or state.status!=JobStatus.PENDING:
                 raise ValueError('pending job identity or containment is unverified')

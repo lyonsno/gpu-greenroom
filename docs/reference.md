@@ -77,11 +77,42 @@ Use `--performance-window "reason for measurement"` on `submit` or
 Command.v2 and command.v3 manifests accept the same nonblank
 `performance_window` field. Ordinary jobs do not prompt.
 
-At dispatch, a macOS native confirmation asks the operator to quit Chrome or
-stop live rendering and other GPU-heavy activity. Cancel run is the default;
-only Start measurement launches the underlying command. Missing console,
-unsupported host, or dialog failure refuses launch. Greenroom does not close,
-suspend, or signal unrelated applications.
+Operator confirmation asks for Chrome, live rendering, and other competing
+GPU activity to stop before measuring. Greenroom does not close, suspend, or
+signal unrelated applications.
+
+### Parked Confirmation (Dispatch Policy v6)
+
+Dispatch policy `gpu-greenroom.dispatch-policy.v6` keeps unanswered
+performance jobs pending without taking an execution slot. Enable it through
+`dispatch-policy --config` with an otherwise unchanged policy only after the
+worker, console, and external-admission/checkpoint clients support v6. Workers
+must advertise `performance-admission.v1`; a pre-v6 reader refuses the policy
+rather than treating an unanswered offer as runnable. Quiesce current execution
+before changing the policy and retain the previous config for rollback.
+
+Native dialogs and the authenticated console answer the same job/digest/offer.
+Other eligible work proceeds while an offer is open. **Confirm for next slot**
+accepts only a job that is next in eligible dispatch order; it can wait for the
+current managed execution to finish without interrupting it. If a different
+managed claim, an external lease change, or a new dispatch-policy epoch
+intervenes, a fresh offer is required. The worker still owns flock and
+revalidates standard admission, including pause, leases, and request validation.
+Confirmation never proves the GPU was quiet.
+
+**Remind me later** schedules a fresh offer without holding a slot.
+**Cancel run** records unstarted cancellation; it can be restored as a new
+queue entry by the normal console controls. Dismissal alone is not cancellation.
+Decisions and superseded offers are stored with the job, separately from the
+execution receipt. While production uses an earlier policy, behavior is as
+described below.
+
+### Legacy In-Slot Confirmation (Dispatch Policy v1-v5)
+
+At dispatch, the macOS native dialog defaults to Cancel run; only Start
+measurement launches the underlying command. Missing console, unsupported
+host, or dialog failure refuses launch unless the exact attempt was answered
+through the console.
 
 The prompt includes **Remind me later** and an editable **Remind me in
 (minutes)** field, initially **5**. Choosing that action puts this same job in

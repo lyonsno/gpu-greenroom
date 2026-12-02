@@ -1,0 +1,275 @@
+import json
+import sys
+import threading
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from unittest.mock import Mock
+
+import pytest
+
+from gpu_queue import performance_admission, performance_window
+from gpu_queue.job_controls import eligible_retry
+from gpu_queue.models import JobRequest
+from gpu_queue.operator_attention import snapshot, start
+from gpu_queue.operator_server import make_handler, queue_snapshot
+from gpu_queue.queue import GPUQueue
+from tests.test_external_admission import call as external_claim
+
+
+POLICY = {'schema': 'gpu-greenroom.dispatch-policy.v6', 'mode': 'fifo'}
+
+
+def enabled(tmp_path, mode='fifo'):
+    queue = GPUQueue(tmp_path / 'queue')
+    queue.configure_dispatch({**POLICY, 'mode': mode}, owner='test-operator')
+    return queue
+
+
+def submit(queue, marker, *, performance=False, route=None):
+    request = JobRequest(
+        job_type='command', input_path='', command_cwd=str(marker.parent),
+        command_argv=[sys.executable, '-c', f'from pathlib import Path; Path({str(marker)!r}).touch()'],
+        route_identity=route or ('test/measurement' if performance else 'test/ordinary'),
+        performance_window='Measure frame timing' if performance else None,
+    )
+    return request, queue.submit(request)
+
+
+def test_unanswered_performance_job_does_not_hold_execution(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    performance_marker = tmp_path / 'performance-ran'
+    ordinary_marker = tmp_path / 'ordinary-ran'
+
+    performance, _ = submit(queue, performance_marker, performance=True)
+    submit(queue, ordinary_marker)
+
+    blocking_runner_entries = []
+    original_runner = performance_window.runner_command
+
+    def watch_runner(job_dir, request, argv, timeout):
+        blocking_runner_entries.append(request.job_id)
+        launch = original_runner(job_dir, request, argv, timeout)
+        return [sys.executable, '-c',
+                'import json,sys;from pathlib import Path;from gpu_queue.performance_window import run;'
+                'sys.exit(run(json.loads(Path(sys.argv[1]).read_text()),prompt=lambda _:False))',
+                launch[-1]]
+
+    monkeypatch.setattr(performance_window, 'runner_command', watch_runner)
+    assert queue.run_one({})
+    assert ordinary_marker.is_file(), 'an unanswered prompt must not take the next execution slot'
+    assert blocking_runner_entries == []
+    assert (queue.queue_dir / 'pending' / performance.job_id / 'status.json').is_file()
+    assert not (queue.queue_dir / 'running' / performance.job_id).exists()
+    assert not performance_marker.exists()
+    lock = queue._try_execution_lock()
+    assert lock is not None, 'an unanswered offer must not retain flock'
+    lock.close()
+
+
+def answer_args(offer, action='start'):
+    return {'job_id': offer['job_id'], 'attempt_id': offer['attempt_id'],
+            'request_digest': offer['request_digest'], 'request_id': 'test-'+action,
+            'action': action}
+
+
+def test_exact_answer_executes_once_without_a_second_prompt(tmp_path):
+    queue = enabled(tmp_path)
+    marker = tmp_path / 'measurement'
+    job, pending = submit(queue, marker, performance=True)
+    assert queue.run_one({}) is False
+    offer = performance_admission.read_offer(pending)
+    args = {**answer_args(offer), 'source': 'operator-console'}
+    with pytest.raises(ValueError, match='changed'):
+        performance_admission.answer(queue, **{**args, 'request_digest': '0' * 64})
+    answer = performance_admission.answer(queue, **args)
+    assert not marker.exists()
+    assert performance_admission.answer(queue, **args) == answer
+    assert queue.run_one({})
+    terminal = queue.queue_dir / 'done' / job.job_id
+    perf = json.loads((terminal / 'receipt.json').read_text())['performance_window']
+    assert marker.is_file()
+    assert perf['attempt_id'] == offer['attempt_id']
+    assert perf['status'] == 'complete' and perf['quietness_proved'] is False
+    assert not list(terminal.glob('performance-native-*.json'))
+    assert queue.run_one({}) is False
+
+
+def test_unsupported_worker_cannot_dispatch_through_parked_policy(tmp_path):
+    from gpu_queue.queue import worker_identity
+
+    queue = enabled(tmp_path)
+    job, pending = submit(queue, tmp_path / 'measurement', performance=True)
+    submit(queue, tmp_path / 'ordinary')
+    identity = worker_identity()
+    identity['capabilities'] = [c for c in identity['capabilities']
+                                if c != 'performance-admission.v1']
+    assert queue.run_one({}, claimant=identity) is False
+    assert not (pending / 'performance-offer.json').exists()
+    assert not list((queue.queue_dir / 'running').iterdir())
+
+
+def test_quick_order_is_computed_after_removing_unanswered_offers(tmp_path):
+    queue = enabled(tmp_path, 'two-class')
+    queue.configure_dispatch({**POLICY, 'mode': 'two-class', 'quick_routes': {
+        'test/measurement': 'fixture', 'test/quick': 'fixture'}}, owner='test-operator')
+    parked, _ = submit(queue, tmp_path/'parked', performance=True)
+    submit(queue, tmp_path/'normal')
+    submit(queue, tmp_path/'quick', route='test/quick')
+    assert queue.run_one({})
+    assert (tmp_path/'quick').exists() and not (tmp_path/'normal').exists()
+    assert queue.get_job(parked.job_id).status.value == 'pending'
+    assert queue.run_one({}) and (tmp_path/'normal').exists()
+
+
+def test_new_quick_claim_invalidates_start_answer(tmp_path):
+    queue = enabled(tmp_path, 'two-class')
+    queue.configure_dispatch({**POLICY, 'mode': 'two-class', 'quick_routes': {
+        'test/quick': 'fixture'}}, owner='test-operator')
+    job, path = submit(queue, tmp_path/'parked', performance=True)
+    assert not queue.run_one({})
+    old = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(old), source='native')
+    submit(queue, tmp_path/'quick', route='test/quick')
+    assert queue.run_one({}) and (tmp_path/'quick').exists()
+    assert not queue.run_one({})
+    fresh = performance_admission.read_offer(path)
+    assert fresh['attempt_id'] != old['attempt_id'] and 'decision' not in fresh
+    assert not (tmp_path/'parked').exists()
+    assert queue.get_job(job.job_id).status.value == 'pending'
+
+
+def test_external_lease_can_pass_an_unanswered_offer(tmp_path):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'parked', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    held = external_claim(queue.queue_dir)
+    assert held['status'] == 'held'
+    with pytest.raises(ValueError, match='external holder'):
+        performance_admission.answer(queue, **answer_args(offer), source='native')
+    queue.release_lease(held['leaseId'], released_by='fixture', reason='fixture complete')
+    assert queue.get_job(job.job_id).status.value == 'pending'
+    assert not (tmp_path/'parked').exists()
+
+
+def test_defer_reoffers_without_running_and_fences_late_answer(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    _, path = submit(queue, tmp_path/'parked', performance=True)
+    assert not queue.run_one({})
+    old = performance_admission.read_offer(path)
+    answer = performance_admission.answer(queue, **answer_args(old, 'defer'),
+                                          source='native', defer_minutes=5)
+    submit(queue, tmp_path/'other')
+    assert queue.run_one({}) and (tmp_path/'other').exists()
+    assert performance_admission.read_offer(path)['attempt_id'] == old['attempt_id']
+    monkeypatch.setattr(performance_admission.time, 'time', lambda: answer['deferred_until'] + 1)
+    assert not queue.run_one({})
+    fresh = performance_admission.read_offer(path)
+    assert fresh['attempt_id'] != old['attempt_id'] and 'decision' not in fresh
+    with pytest.raises(ValueError, match='changed'):
+        performance_admission.answer(queue, **answer_args(old), source='operator-console')
+    assert not (tmp_path/'parked').exists()
+
+
+def test_cancel_receipt_recovers_interrupted_containment_move(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'parked', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    move = queue._move_job
+    def fail(source, dest):
+        raise OSError('simulated crash before rename')
+    monkeypatch.setattr(queue, '_move_job', fail)
+    with pytest.raises(OSError, match='simulated crash'):
+        performance_admission.answer(queue, **answer_args(offer, 'cancel'), source='native')
+    monkeypatch.setattr(queue, '_move_job', move)
+    assert not queue.run_one({})
+    terminal = queue.queue_dir/'cancelled'/job.job_id
+    receipt = json.loads((terminal/'receipt.json').read_text())
+    state = queue.get_job(job.job_id)
+    assert receipt['execution_started'] is False and state.started_at is None
+    assert eligible_retry(terminal, job, state)
+    assert not (tmp_path/'parked').exists()
+
+
+def test_real_monitor_action_uses_the_pending_offer(tmp_path):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'parked', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    server = ThreadingHTTPServer(('127.0.0.1', 0),
+        make_handler(queue, 'test-token', local_operator=True, job_control=True))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f'http://127.0.0.1:{server.server_port}'
+
+    def post(body, token='test-token'):
+        request = Request(base+'/api/performance-offer', data=json.dumps(body).encode(),
+                          headers={'Authorization': 'Bearer '+token, 'Content-Type': 'application/json'})
+        with urlopen(request, timeout=5) as response:
+            return json.load(response)
+
+    args = {**answer_args(offer), 'defer_minutes': 5}
+    try:
+        data = snapshot(queue.queue_dir, queue_snapshot(queue, 'active'), base+'/')
+        item, = data['items']
+        assert item['job_id'] == job.job_id and item['decision_protocol'] == 'parked.v1'
+        assert item['attempt_id'] == offer['attempt_id'] and item['web_action']
+        assert data['queue']['running'] == 0
+        for body, token, status in [(args, 'wrong', 401), ({**args, 'attempt_id': 'b'*32}, 'test-token', 409)]:
+            with pytest.raises(HTTPError) as error:
+                post(body, token)
+            assert error.value.code == status
+        accepted = post(args)
+        assert accepted['source'] == 'operator-console' and post(args) == accepted
+        assert not snapshot(queue.queue_dir, queue_snapshot(queue, 'active'), base+'/')['items']
+        assert queue.run_one({}) and (tmp_path/'parked').exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_monitor_native_prompt_observes_the_exact_shared_answer(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'parked', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    opened, answered, dismissed = (threading.Event() for _ in range(3))
+    checks = []
+
+    def prompt(spec, message, *, check_answer):
+        checks.append((spec['job_id'], spec['parked'], check_answer()))
+        opened.set()
+        if answered.wait(5) and check_answer():
+            dismissed.set()
+        return None
+
+    monkeypatch.setattr(performance_window, '_native_prompt', prompt)
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert opened.wait(5) and checks == [(job.job_id, True, False)]
+        submit(queue, tmp_path/'other')
+        assert queue.run_one({}) and (tmp_path/'other').exists()
+        performance_admission.answer(queue, **answer_args(offer, 'defer'), source='operator-console')
+        answered.set()
+        assert dismissed.wait(5)
+        assert queue.get_job(job.job_id).status.value == 'pending'
+    finally:
+        answered.set()
+        stop.set()
+
+
+@pytest.mark.parametrize('flags, reply', [(0, False), (1, True), (3, None), (9, None)])
+def test_parked_native_dialog_only_cancels_on_explicit_cancel(monkeypatch, flags, reply):
+    cf = Mock()
+    def response(*args):
+        args[-1]._obj.value = flags
+        return 0
+    cf.CFUserNotificationReceiveResponse.side_effect = response
+    monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
+    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window.ctypes.c_void_p, 'in_dll', lambda *_: Mock(value=100))
+    spec = {'job_id': 'test', 'reason': 'measure', 'route': 'fixture', 'parked': True}
+    assert performance_window._native_prompt(spec) is reply

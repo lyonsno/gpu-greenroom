@@ -96,7 +96,7 @@ def _safe_substitute(template: str, mapping: dict) -> str:
 def effective_worker_capabilities() -> frozenset[str]:
     configured = os.environ.get("GPU_GREENROOM_WORKER_CAPABILITIES")
     if configured is None:
-        return DEFAULT_WORKER_CAPABILITIES | {dispatch.CAPABILITY,dispatch.OVERRIDE_CAPABILITY,'structured-command.v2','checkpoint-continuation.v1',admission.CAPABILITY,performance_window.CAPABILITY,'job-cancellation.v1',dispatch.HISTORY_CAPABILITY,'runtime-hint.v1','operator-job-controls.v1','producer-owned-checkpoints.v1','prepared-checkpoint-continuation.v1'}
+        return DEFAULT_WORKER_CAPABILITIES | {dispatch.CAPABILITY,dispatch.OVERRIDE_CAPABILITY,'structured-command.v2','checkpoint-continuation.v1',admission.CAPABILITY,performance_window.CAPABILITY,'job-cancellation.v1',dispatch.HISTORY_CAPABILITY,'runtime-hint.v1','operator-job-controls.v1','producer-owned-checkpoints.v1','prepared-checkpoint-continuation.v1','performance-admission.v1'}
     return frozenset(
         capability.strip()
         for capability in configured.split(",")
@@ -1982,13 +1982,17 @@ class GPUQueue:
                 current=dispatch.policy(self.queue_dir)
             except (ValueError,OSError):
                 current={}
-            if current.get('schema') in (dispatch.OVERRIDE_SCHEMA,dispatch.HISTORY_SCHEMA,dispatch.HINT_SCHEMA,dispatch.CONTROL_SCHEMA):
+            requested_schema = value['schema']
+            if current.get('schema') in (dispatch.OVERRIDE_SCHEMA,dispatch.HISTORY_SCHEMA,dispatch.HINT_SCHEMA,*dispatch.CONTROL_SCHEMAS):
                 value = {**value, 'schema': dispatch.HINT_SCHEMA if value.get('producer_hints') is not None else dispatch.HISTORY_SCHEMA if value.get('runtime_history') is not None else dispatch.OVERRIDE_SCHEMA,
                          'job_overrides': current.get('job_overrides', {}),
                          'action_receipts': current.get('action_receipts', {})}
-            if current.get('schema') == dispatch.CONTROL_SCHEMA:
-                value.update(schema=dispatch.CONTROL_SCHEMA, **{key:current.get(key,{})
+            if current.get('schema') in dispatch.CONTROL_SCHEMAS:
+                value.update(schema=current['schema'], **{key:current.get(key,{})
                     for key in ('job_holds','job_positions','job_actions','job_restores')})
+            if requested_schema == dispatch.PERFORMANCE_SCHEMA:
+                value['schema'] = requested_schema
+            value = dispatch.validate(value)
             fields={key:item for key,item in current.items() if key not in {'epoch','owner','configured_at'}}
             if value==fields and not reset_fairness:
                 return current
@@ -2029,8 +2033,8 @@ class GPUQueue:
             updated = {**config, 'schema': dispatch.HINT_SCHEMA if config.get('producer_hints') is not None else dispatch.HISTORY_SCHEMA if config.get('runtime_history') is not None else dispatch.OVERRIDE_SCHEMA,
                        'job_overrides': {**config.get('job_overrides', {}), job_id: receipt},
                        'action_receipts': {**config.get('action_receipts', {}), request_id: receipt}}
-            if config['schema'] == dispatch.CONTROL_SCHEMA:
-                updated['schema'] = dispatch.CONTROL_SCHEMA
+            if config['schema'] in dispatch.CONTROL_SCHEMAS:
+                updated['schema'] = config['schema']
             dispatch.atomic_write(self.queue_dir / 'dispatch-policy.json', dispatch.validate(updated))
             return receipt
 
@@ -2227,6 +2231,7 @@ class GPUQueue:
         Returns True if a job was run, False if queue was empty.
         """
         from .job_controls import recover as recover_operator_jobs
+        from . import performance_admission
         try:
             recover_operator_jobs(self)
         except (ValueError,KeyError,TypeError,OSError) as error:
@@ -2243,6 +2248,8 @@ class GPUQueue:
             return False
 
         performance_notice = None
+        confirmed_offer = None
+        eligible_paths = None
         try:
             with self._coordination_lock():
                 if self.is_paused():
@@ -2259,7 +2266,7 @@ class GPUQueue:
                 effective_claimant = claimant or worker_identity()
                 try:
                     dispatch_policy=dispatch.policy(self.queue_dir)
-                    if dispatch_policy['schema'] == dispatch.CONTROL_SCHEMA and 'operator-job-controls.v1' not in effective_claimant.get('capabilities',[]):
+                    if dispatch_policy['schema'] in dispatch.CONTROL_SCHEMAS and 'operator-job-controls.v1' not in effective_claimant.get('capabilities',[]):
                         return False
                     if dispatch_policy['mode']=='two-class' and dispatch.CAPABILITY not in effective_claimant.get('capabilities',[]):
                         return False
@@ -2269,7 +2276,15 @@ class GPUQueue:
                         return False
                     if dispatch_policy['schema'] == dispatch.HINT_SCHEMA and 'runtime-hint.v1' not in effective_claimant.get('capabilities', []):
                         return False
-                    job_dir = self._next_pending(dispatch_policy)
+                    if dispatch_policy['schema'] == dispatch.PERFORMANCE_SCHEMA:
+                        if performance_admission.CAPABILITY not in effective_claimant.get('capabilities', []):
+                            return False
+                        performance_admission.recover_cancellations_locked(self)
+                        choices = performance_admission.ordered(self.queue_dir, dispatch_policy, prepare=True)
+                        job_dir, confirmed_offer = choices[0] if choices else (None, None)
+                        eligible_paths = {path for path, _ in choices}
+                    else:
+                        job_dir = self._next_pending(dispatch_policy)
                 except (ValueError,KeyError,TypeError,OSError) as error:
                     dispatch.atomic_write(self.queue_dir/'dispatch-error.json',
                         {'schema':'gpu-greenroom.dispatch-error.v1','phase':'dispatch-policy','error':str(error),
@@ -2361,6 +2376,8 @@ class GPUQueue:
                 bypassed_normal_pairs: list[tuple[float, str]] = []
                 if service_class == "quick":
                     for other_dir in other_pending_dirs:
+                        if eligible_paths is not None and other_dir not in eligible_paths:
+                            continue
                         try:
                             other_raw, other_digest = dispatch.read_request(
                                 other_dir / "request.json"
@@ -2405,9 +2422,10 @@ class GPUQueue:
                 }
                 if dispatch_policy['mode'] == 'two-class' and request.job_id in dispatch_policy.get('job_overrides', {}):
                     state.dispatch['operator_override'] = dispatch_policy['job_overrides'][request.job_id]
-                if dispatch_policy['mode']=='two-class':
+                if dispatch_policy['mode']=='two-class' or dispatch_policy['schema'] == dispatch.PERFORMANCE_SCHEMA:
+                    last_class = service_class if dispatch_policy['mode'] == 'two-class' else dispatch.last_class(self.queue_dir)
                     dispatch.atomic_write(self.queue_dir/'dispatch-state.json',
-                        {'schema':'gpu-greenroom.dispatch-state.v1','last_class':service_class,
+                        {'schema':'gpu-greenroom.dispatch-state.v1','last_class':last_class,
                          'job_id':state.job_id,'policy_epoch':dispatch_policy.get('epoch'),'claimed_at':state.started_at})
                 self._write_text_atomic(job_dir / "status.json", state.to_json())
                 queue_wait_seconds = (
@@ -2661,7 +2679,10 @@ class GPUQueue:
                             run_env['GPU_GREENROOM_CONTEXT']=str(context_path.resolve())
                             run_env['GPU_GREENROOM_READY_FD']=str(ready_read)
                             child_options['pass_fds']=(ready_read,)
-                        if request.performance_window is not None:
+                        if confirmed_offer is not None:
+                            launch_cmd = performance_window.runner_command(
+                                job_dir, request, cmd, job_timeout, confirmed_offer=confirmed_offer)
+                        elif request.performance_window is not None:
                             launch_cmd = performance_window.runner_command(job_dir, request, cmd, job_timeout)
                         with self._coordination_lock():
                             if read_cancellation(job_dir, state):

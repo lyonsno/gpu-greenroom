@@ -11,7 +11,7 @@ import math
 import re
 import time
 
-from . import dispatch
+from . import dispatch, performance_admission
 from .models import ExternalLease, JobRequest, JobState, JobStatus, LeaseStatus
 
 JOB_TYPE = "external-lease-admission"
@@ -152,8 +152,10 @@ def queued_claim(queue, *, lease_id, **identity):
                 return {"status": current.lifecycle_state.value, "jobId": job_id, "leaseId": lease_id}
             if state.status != JobStatus.PENDING:
                 return {"status": state.status.value, "jobId": job_id}
-            order = dispatch.pending_order(queue.queue_dir)
-            ids = [path.name for path in order]
+            config = dispatch.policy(queue.queue_dir)
+            if config['schema'] == dispatch.PERFORMANCE_SCHEMA:
+                performance_admission.recover_cancellations_locked(queue)
+            ids = [path.name for path, _ in performance_admission.ordered(queue.queue_dir, config)]
             if job_id not in ids:
                 return {"status": "waiting", "jobId": job_id, "position": None, "ahead": [],
                         "queueHeld": True, "reason": "operator queue hold", "queueDir": str(queue.queue_dir)}

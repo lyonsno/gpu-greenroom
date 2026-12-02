@@ -180,7 +180,7 @@ def perform(queue, *, job_id, request_digest, expected_status, expected_started_
                                       {key:value for key,value in record.items() if key != 'attempts'}]}
                 dispatch.atomic_write(event_path,record)
             return {'status':record['status'], 'event_id':event_id}
-        updated = {**config, 'schema':SCHEMA}
+        updated = {**config, 'schema': config['schema'] if config['schema'] in dispatch.CONTROL_SCHEMAS else SCHEMA}
         holds = dict(config.get('job_holds', {}))
         if action in {'pause','resume'}:
             if state.status not in {JobStatus.RUNNING, JobStatus.PENDING}:

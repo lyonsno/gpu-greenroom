@@ -177,6 +177,9 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
         'Confirmation does not verify GPU quietness.')
     if error_message:
         message += '\n\n' + error_message
+    if spec.get('parked'):
+        message += ('\n\nOther eligible work can run while you decide. '
+                    'Confirm only when you can keep competing activity stopped for the next slot.')
     if spec.get('attention_url'):
         message = (f"Job: {spec['job_id']}\nOwner: {spec.get('owner') or 'not recorded'}\n\n"
                    f"{spec['reason']}\n\nAn owner notice was saved first; Greenroom shows its delivery status. This alert does not stop the job. "
@@ -203,7 +206,8 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
         dictionary = keep(cf.CFDictionaryCreateMutable(None, 0, None, None))
         fields = (
                 ('AlertHeader', 'Greenroom: performance measurement'), ('AlertMessage', message),
-                ('DefaultButtonTitle', 'Cancel run'), ('AlternateButtonTitle', 'Start measurement'),
+                ('DefaultButtonTitle', 'Cancel run'),
+                ('AlternateButtonTitle', 'Confirm for next slot' if spec.get('parked') else 'Start measurement'),
                 ('OtherButtonTitle', 'Remind me later'), ('TextFieldTitles', 'Remind me in (minutes)'),
                 ('TextFieldValues', '5'))
         if spec.get('attention_url'):
@@ -255,6 +259,8 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
             if not cf.CFStringGetCString(value, buffer, size, 0x08000100):
                 raise ValueError('Could not read reminder delay')
             return {'defer_minutes': buffer.value.decode('utf-8')}
+        if spec.get('parked') and response.value not in (0, 1):
+            return None
         return response.value == 1
     finally:
         if notification and not settled:
@@ -352,13 +358,16 @@ def notify_completion(job_dir, request, receipt):
     return report
 
 
-def runner_command(job_dir, request, argv, timeout):
+def runner_command(job_dir, request, argv, timeout, *, confirmed_offer=None):
     spec = {'schema': SCHEMA, 'job_id': request.job_id, 'owner': request.agent_id,
             'route': request.route_identity or request.job_type, 'reason': request.performance_window,
             'argv': argv, 'timeout': timeout, 'attempt_id': uuid.uuid4().hex,
             'receipt_path': str((job_dir / 'performance-window.json').resolve())}
     spec['request_digest'] = hashlib.sha256((job_dir/'request.json').read_bytes()).hexdigest()
     spec['started_at'] = json.loads((job_dir/'status.json').read_text())['started_at']
+    if confirmed_offer is not None:
+        spec['attempt_id'] = confirmed_offer['attempt_id']
+        spec['confirmed_offer'] = confirmed_offer
     validation_path = job_dir / 'validation.json'
     if 'command-preflight.v1' in request.required_worker_capabilities or validation_path.exists():
         spec['validation'] = json.loads(validation_path.read_text())
@@ -371,25 +380,38 @@ def runner_command(job_dir, request, argv, timeout):
 def run(spec, *, prompt=None):
     spec = {**spec, 'attempt_id':spec.get('attempt_id') or uuid.uuid4().hex}
     path = Path(spec['receipt_path'])
+    offer = spec.get('confirmed_offer')
     report = {'schema': SCHEMA, 'job_id': spec['job_id'], 'owner': spec['owner'],
               'route': spec['route'], 'reason': spec['reason'], 'status': 'waiting',
               'phase': 'operator-confirmation', 'requested_at': time.time(),
               'backend': 'CoreFoundation.CFUserNotificationCreate',
-              'decision_protocol': 'shared.v1',
+              'decision_protocol': 'parked.v1' if offer is not None else 'shared.v1',
               'attempt_id': spec.get('attempt_id') or uuid.uuid4().hex,
               'quietness_proved': False, 'authority': 'operator-acknowledgement-only',
               'workload_started': False, 'workload_argv': spec['argv']}
-    atomic_write(path, report)
     try:
+        if offer is not None:
+            report['phase'] = 'performance-admission'
+        atomic_write(path, report)
         binding = attempt_binding(path.parent,spec['attempt_id'],job_id=spec['job_id'])
         if binding and any(spec.get(key) != field for key,field in binding.items()):
             raise ValueError('runner invocation conflicts with original execution attempt')
-        accepted = decision(path.parent,spec['attempt_id'],job_id=spec['job_id'])
-        answer = answer_from_decision(accepted) if accepted else (prompt or native_dialog)(spec)
-        accepted = decide(path.parent, attempt_id=spec['attempt_id'],request_id=uuid.uuid4().hex,
-                          action='defer' if isinstance(answer,dict) and 'defer_minutes' in answer else
-                                 'start' if answer is True else 'cancel', source='native',
-                          defer_minutes=answer.get('defer_minutes',5) if isinstance(answer,dict) else 5)
+        if offer is not None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from gpu_queue.performance_admission import read_offer
+            if not binding or read_offer(path.parent, digest=binding['request_digest']) != offer:
+                raise ValueError('parked confirmation conflicts with the exact launched request')
+            accepted = offer.get('decision') or {}
+            if accepted.get('action') != 'start' or offer['attempt_id'] != spec['attempt_id']:
+                raise ValueError('parked performance attempt has no exact Start answer')
+            report['requested_at'] = offer['offered_at']
+        else:
+            accepted = decision(path.parent,spec['attempt_id'],job_id=spec['job_id'])
+            answer = answer_from_decision(accepted) if accepted else (prompt or native_dialog)(spec)
+            accepted = decide(path.parent, attempt_id=spec['attempt_id'],request_id=uuid.uuid4().hex,
+                              action='defer' if isinstance(answer,dict) and 'defer_minutes' in answer else
+                                     'start' if answer is True else 'cancel', source='native',
+                              defer_minutes=answer.get('defer_minutes',5) if isinstance(answer,dict) else 5)
         answer = answer_from_decision(accepted)
         report['decision'] = accepted
         if isinstance(answer, dict) and 'defer_minutes' in answer:
@@ -404,7 +426,7 @@ def run(spec, *, prompt=None):
             report['operator_wait_seconds'] = report['finished_at'] - report['requested_at']
             atomic_write(path, report)
             return 125
-        report.update(status='confirmed', confirmed_at=time.time())
+        report.update(status='confirmed', confirmed_at=accepted['decided_at'] if offer else time.time())
         report['operator_wait_seconds'] = report['confirmed_at'] - report['requested_at']
         atomic_write(path, report)
         report.update(phase='validation-invalidated')
