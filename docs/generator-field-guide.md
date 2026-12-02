@@ -82,6 +82,22 @@ be ignored or heavily regularized, while a plausible, overdetermined source may
 be followed very closely. Do not infer a smooth response curve from one strong
 or weak result.
 
+### Sparse conditioning for connected parts
+
+When the position of an opening, bearing or free edge matters and its final shape is open, try drawing just those landmarks. In the prompt, name the finished parts and describe what one part does as it passes through the landmarks. Leave some space for the generator to design the connection.
+
+| Authoring question | Observation on FLUX.3 Klein reference-image runs |
+| --- | --- |
+| Can two sections suggest a body? | Two isolated rings on a basalt nozzle became prominent openings. With softened rings and a faint axial bridge, the housing extended along the bridge toward the rear coupling. On a piston, isolated sections could become washers. Softly connected sections produced a barrel and thinner rod, sometimes with a visible gap at the mount. |
+| Can a mark belong to the same surface as another mark? | Four kiln sketches held the front mouth fixed and varied the rear arc and connecting fill. On each identical input, changing “runs from the wide refractory mouth to the taller narrow rear housing” to a one-piece pressed cowl that “flares around the firebrick mouth and draws together over a rounded rear shoulder” removed the rectangular chimney. The rear cue could become a rib or the curved end of the shell. The wording changed material and construction as well as verbs. |
+| Does following a mark establish which part moved? | In a forked canopy sketch, faint branches meeting a shared heel became the sides of a triangular opening. Extending one tip stretched its lip. The generated part occupied the indicated span but supplied a different connection than the intended pair of tines. |
+
+![Four matched conditioning inputs above the two kiln outputs for each input, with both exact prompts printed at the top.](assets/flux3-kiln-cross-sections.jpg)
+
+To test a proposed control, hold the seed and prompt fixed, move one landmark, and compare the fixed end, the moved end and the material between them. Repeat that pair with a faint connecting surface if the identity of the part is ambiguous. To test the words, reuse the **exact conditioning bytes** across prompts. Record what each mark became in the output: a boundary, a rib, a hole, a separate fitting, or an edge of the intended part. A visible gap at a piston mount matters even when the cylinder looks convincing.
+
+These are observations of single-view images on the four-step, 512-square FLUX.3 Klein WebGPU reference route. The illustrated kiln comparison used seed 11221, Kaminos revision `f21db1ba6635`, and the same four reference images in both rows. The basalt nozzle comparison used seed 11201. Whether the depicted parts can articulate in 3D is a separate question.
+
 ## Assay design
 
 Use the same source, prompt, seed, and settings when comparing routes. When
