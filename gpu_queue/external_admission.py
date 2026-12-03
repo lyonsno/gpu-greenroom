@@ -275,16 +275,23 @@ def warm_control(root, request, digest, state, config, current):
 
 
 def warm_controls(root, config, current):
-    ids = set(config.get("job_holds", {}))
-    if current and current.admission_job_id:
-        ids.add(current.admission_job_id)
+    holds = config.get("job_holds", {})
+    ids = set(holds)
+    current_job_id = current.admission_job_id if current else None
+    if current_job_id:
+        ids.add(current_job_id)
     controls = []
     for job_id in sorted(j for j in ids if j.startswith("external-")):
         path = root / "done" / job_id
         try:
             raw, digest = dispatch.read_request(path / "request.json")
+            hold = holds.get(job_id)
+            if hold is not None and hold["request_digest"] != digest:
+                raise ValueError("warm pause request identity changed")
             request = JobRequest.from_json(json.dumps(raw))
             if not warm_ticket(request):
+                if hold is not None:
+                    raise ValueError("held external admission no longer declares warm pause")
                 continue
             state = JobState.from_json((path / "status.json").read_text())
             if request.job_id != job_id or state.job_id != job_id or state.status != JobStatus.DONE:
@@ -293,7 +300,7 @@ def warm_controls(root, config, current):
             if control:
                 controls.append(control)
         except FileNotFoundError:
-            if job_id in config.get("job_holds", {}):
+            if job_id in holds or job_id == current_job_id:
                 controls.append({"job_id": job_id, "phase": "unverified", "error": "warm admission record is missing"})
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             controls.append({"job_id": job_id, "phase": "unverified", "error": str(error)})

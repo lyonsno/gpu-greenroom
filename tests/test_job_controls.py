@@ -381,7 +381,7 @@ def test_old_or_lost_external_holder_cannot_resume_as_warm(tmp_path, monkeypatch
         act(q, path, 'resume')
 
 
-@pytest.mark.parametrize('fault', ['missing_lease', 'numeric_lease', 'digest', 'history', 'status'])
+@pytest.mark.parametrize('fault', ['missing_lease', 'numeric_lease', 'digest', 'history', 'status', 'unmarked', 'wrong_type', 'active_missing_status'])
 def test_bad_warm_ticket_keeps_queue_snapshot_available(tmp_path, fault):
     from http.server import ThreadingHTTPServer
     from threading import Thread
@@ -392,9 +392,12 @@ def test_bad_warm_ticket_keeps_queue_snapshot_available(tmp_path, fault):
     q = GPUQueue(tmp_path)
     owned = warm_claim(q, 'warm-damaged')
     path = tmp_path / 'done' / owned['jobId']
-    act(q, path, 'pause')
-    q.release_lease('warm-damaged', released_by='fixture-owner', reason=external_admission.WARM_PAUSE_REASON)
-    assert queue_snapshot(q)['warm_pauses'][0]['phase'] == 'paused'
+    if fault != 'active_missing_status':
+        act(q, path, 'pause')
+        q.release_lease('warm-damaged', released_by='fixture-owner', reason=external_admission.WARM_PAUSE_REASON)
+        assert queue_snapshot(q)['warm_pauses'][0]['phase'] == 'paused'
+    else:
+        assert queue_snapshot(q)['warm_pauses'][0]['phase'] == 'running'
     pending = job(q, at=2)
     if fault == 'history':
         started = warm_claim(q, 'history-replacement', warm_pause=False)
@@ -406,6 +409,8 @@ def test_bad_warm_ticket_keeps_queue_snapshot_available(tmp_path, fault):
         pending = job(q, at=3)
     elif fault == 'status':
         (path / 'status.json').write_text('{')
+    elif fault == 'active_missing_status':
+        (path / 'status.json').unlink()
     else:
         request_file = path / 'request.json'
         payload = json.loads(request_file.read_text())
@@ -413,6 +418,10 @@ def test_bad_warm_ticket_keeps_queue_snapshot_available(tmp_path, fault):
             payload['params']['external_lease'].pop('lease_id')
         elif fault == 'numeric_lease':
             payload['params']['external_lease']['lease_id'] = 5
+        elif fault == 'unmarked':
+            payload['params']['external_lease'].pop('warm_pause')
+        elif fault == 'wrong_type':
+            payload['job_type'] = 'command'
         else:
             payload['agent_id'] = 'modified-after-admission'
         request_file.write_text(json.dumps(payload))
