@@ -72,7 +72,7 @@ receipt still describes admission.
 
 The producer observes the hold through `warm_pause_requested`. At its
 checkpoint it fences device work, saves the next work unit and releases the
-lease using `WARM_PAUSE_REASON`. The monitor shows **Paused · model resident**
+lease using `WARM_PAUSE_REASON`. The monitor shows **Paused · execution released**
 once the lease release is recorded and the holder is still observable.
 Other jobs may run during the pause. **Resume** clears the hold. The producer
 then queues a fresh external admission and waits for a new lease before

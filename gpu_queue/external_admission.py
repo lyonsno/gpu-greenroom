@@ -92,6 +92,8 @@ def queued_claim(queue, *, lease_id, warm_pause=False, **identity):
     job_id = _identity(lease_id)
     if type(warm_pause) is not bool:
         raise ValueError("warm_pause must be a boolean")
+    if warm_pause and not re.fullmatch(r"[A-Za-z0-9_-]+", lease_id):
+        raise ValueError("warm pause needs a lease id supported by operator job controls")
     if warm_pause and (not identity.get("supports_checkpoints") or not identity.get("process_group")):
         raise ValueError("warm pause needs checkpoint support and an observable process group")
     for field in ("owner", "agent_id", "repo_root", "effective_route", "backend", "device", "profile"):
@@ -216,7 +218,17 @@ normal lease release requires the caller's positive settlement evidence.
 
 
 def warm_ticket(request):
-    return request.job_type == JOB_TYPE and request.params.get("external_lease", {}).get("warm_pause") is True
+    if request.job_type != JOB_TYPE:
+        return False
+    identity = request.params.get("external_lease") if isinstance(request.params, dict) else None
+    if not isinstance(identity, dict) or type(identity.get("warm_pause", False)) is not bool:
+        raise ValueError("invalid external lease warm-pause contract")
+    if not identity.get("warm_pause"):
+        return False
+    lease_id = identity.get("lease_id")
+    if request.job_id != _identity(lease_id) or not re.fullmatch(r"[A-Za-z0-9_-]+", lease_id):
+        raise ValueError("warm admission ticket identity changed")
+    return True
 
 
 def warm_control(root, request, digest, state, config, current):
@@ -224,19 +236,17 @@ def warm_control(root, request, digest, state, config, current):
     if state.status != JobStatus.DONE or not warm_ticket(request):
         return None
     lease_id = request.params["external_lease"]["lease_id"]
-    if request.job_id != _identity(lease_id):
-        return None
     if current is not None and current.lease_id == lease_id:
         lease = current
     else:
         history = root / "leases" / "history" / (hashlib.sha256(lease_id.encode()).hexdigest() + ".json")
         try:
             lease = ExternalLease.from_json(history.read_text())
-        except FileNotFoundError:
-            return None
+        except FileNotFoundError as error:
+            raise ValueError("warm admission lease history is unavailable") from error
     if (lease.lease_id != lease_id or lease.admission_job_id != request.job_id
             or lease.claimed_at != state.started_at):
-        return None
+        raise ValueError("warm admission and lease identity disagree")
     hold = config.get("job_holds", {}).get(request.job_id)
     if hold and hold["request_digest"] != digest:
         raise ValueError("warm pause request identity changed")
@@ -273,15 +283,20 @@ def warm_controls(root, config, current):
         path = root / "done" / job_id
         try:
             raw, digest = dispatch.read_request(path / "request.json")
+            request = JobRequest.from_json(json.dumps(raw))
+            if not warm_ticket(request):
+                continue
             state = JobState.from_json((path / "status.json").read_text())
+            if request.job_id != job_id or state.job_id != job_id or state.status != JobStatus.DONE:
+                raise ValueError("warm admission ticket identity or state changed")
+            control = warm_control(root, request, digest, state, config, current)
+            if control:
+                controls.append(control)
         except FileNotFoundError:
-            continue
-        request = JobRequest.from_json(json.dumps(raw))
-        if request.job_id != job_id or state.job_id != job_id:
-            raise ValueError("warm admission ticket identity changed")
-        control = warm_control(root, request, digest, state, config, current)
-        if control:
-            controls.append(control)
+            if job_id in config.get("job_holds", {}):
+                controls.append({"job_id": job_id, "phase": "unverified", "error": "warm admission record is missing"})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            controls.append({"job_id": job_id, "phase": "unverified", "error": str(error)})
     return controls
 
 

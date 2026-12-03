@@ -208,9 +208,9 @@ function render(s){
   for(const item of s.warm_pauses||[]){
     const row=document.createElement('div');row.className='job-actions actions';
     const label=document.createElement('span');label.className='meta';
-    const phase={running:'Running', 'pause-requested':'Pause requested · finishing current image', paused:'Paused · model resident', lost:'Resident holder unavailable'};
-    label.textContent=item.owner+' · '+phase[item.phase];row.append(label);
-    if(s.job_control&&item.phase!=='lost'){
+    const phase={running:'Running', 'pause-requested':'Pause requested · finishing current image', paused:'Paused · execution released', lost:'Resident holder unavailable', unverified:'Warm pause unverified'};
+    label.textContent=(item.owner||item.job_id)+' · '+phase[item.phase]+(item.error?' · '+item.error:'');row.append(label);
+    if(s.job_control&&['running','pause-requested','paused'].includes(item.phase)){
       const button=document.createElement('button');
       const action=item.phase==='running'?'pause':'resume';
       button.textContent=action==='pause'?'Pause':'Resume';

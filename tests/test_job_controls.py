@@ -379,3 +379,54 @@ def test_old_or_lost_external_holder_cannot_resume_as_warm(tmp_path, monkeypatch
     assert queue_snapshot(q)['warm_pauses'][0]['phase'] == 'lost'
     with pytest.raises(ValueError, match='warm holder'):
         act(q, path, 'resume')
+
+
+@pytest.mark.parametrize('fault', ['missing_lease', 'numeric_lease', 'digest', 'history', 'status'])
+def test_bad_warm_ticket_keeps_queue_snapshot_available(tmp_path, fault):
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from urllib.request import Request, urlopen
+    from gpu_queue import external_admission
+    from gpu_queue.operator_server import make_handler
+
+    q = GPUQueue(tmp_path)
+    owned = warm_claim(q, 'warm-damaged')
+    path = tmp_path / 'done' / owned['jobId']
+    act(q, path, 'pause')
+    q.release_lease('warm-damaged', released_by='fixture-owner', reason=external_admission.WARM_PAUSE_REASON)
+    assert queue_snapshot(q)['warm_pauses'][0]['phase'] == 'paused'
+    pending = job(q, at=2)
+    if fault == 'history':
+        started = warm_claim(q, 'history-replacement', warm_pause=False)
+        # The earlier ordinary job retains FIFO. Finish it before requesting again.
+        assert started['status'] == 'waiting'
+        assert q.run_one({})
+        assert warm_claim(q, 'history-replacement', warm_pause=False)['status'] == 'held'
+        q._lease_history_path('warm-damaged').write_text('{')
+        pending = job(q, at=3)
+    elif fault == 'status':
+        (path / 'status.json').write_text('{')
+    else:
+        request_file = path / 'request.json'
+        payload = json.loads(request_file.read_text())
+        if fault == 'missing_lease':
+            payload['params']['external_lease'].pop('lease_id')
+        elif fault == 'numeric_lease':
+            payload['params']['external_lease']['lease_id'] = 5
+        else:
+            payload['agent_id'] = 'modified-after-admission'
+        request_file.write_text(json.dumps(payload))
+    server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(q, 'fixture-token', job_control=True))
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req = Request(f'http://127.0.0.1:{server.server_port}/api/state', headers={'Authorization': 'Bearer fixture-token'})
+        with urlopen(req) as response:
+            snapshot = json.load(response)
+        bad = snapshot['warm_pauses'][0]
+        assert bad['phase'] == 'unverified' and bad['error'] and 'request_digest' not in bad
+        assert any(row['job_id'] == pending.name for row in snapshot['jobs'])
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
