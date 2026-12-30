@@ -263,7 +263,7 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
                     for name, text in (
                             ('AlertHeader', 'Greenroom: keep working'),
                             ('AlertMessage', f"Job {spec['job_id']} did not start. You can keep using Chrome. "
-                                             "Greenroom will ask again when the slot is available."),
+                                             "Check Greenroom for the current job status."),
                             ('DefaultButtonTitle', 'OK')):
                         cf.CFDictionarySetValue(info, key(name), string(text))
                     code = cf.CFUserNotificationUpdate(notification, 0, 1, info)
@@ -409,7 +409,7 @@ def notify_completion(job_dir, request, receipt):
     return report
 
 
-def runner_command(job_dir, request, argv, timeout, *, confirmed_offer=None):
+def runner_command(job_dir, request, argv, timeout, *, confirmed_offer=None, runtime_probe=None):
     spec = {'schema': SCHEMA, 'job_id': request.job_id, 'owner': request.agent_id,
             'route': request.route_identity or request.job_type, 'reason': request.performance_window,
             'argv': argv, 'timeout': timeout, 'attempt_id': uuid.uuid4().hex,
@@ -419,6 +419,9 @@ def runner_command(job_dir, request, argv, timeout, *, confirmed_offer=None):
     if confirmed_offer is not None:
         spec['attempt_id'] = confirmed_offer['attempt_id']
         spec['confirmed_offer'] = confirmed_offer
+        if runtime_probe:
+            spec['runtime_probe'] = runtime_probe
+            spec['output_dir'] = os.path.abspath(request.output_dir)
     validation_path = job_dir / 'validation.json'
     if 'command-preflight.v1' in request.required_worker_capabilities or validation_path.exists():
         spec['validation'] = json.loads(validation_path.read_text())
@@ -489,10 +492,37 @@ def run(spec, *, prompt=None):
             from gpu_queue.models import JobRequest
             admission.assert_current(JobRequest.from_json(json.dumps(spec['request'])), spec['validation'])
         if offer is not None:
-            # Registry probes have run since admission. Preserve the invoked
-            # alias but reject a different executable behind it.
             from gpu_queue import admission
-            admission.check_program(spec['argv'], offer['launch'])
+            binding = offer['launch']
+
+            def validate_target():
+                admission.check_launch(path.parent, binding)
+                if admission.directory_identity('.') != binding.get('directory_identity'):
+                    raise ValueError('confirmed working directory changed before launch')
+                admission.check_program(spec['argv'], binding)
+
+            validate_target()
+            if 'probe_executable' in binding:
+                from gpu_queue.queue import GPUQueue
+                probe = spec['runtime_probe']
+                if probe[0] != binding['probe_executable']:
+                    raise ValueError('registered runtime probe changed before launch')
+                report.update(phase='runtime_identity', probe_started_at=time.time())
+                atomic_write(path, report)
+                # The caller's timeout applies to each command independently.
+                # An unlimited probe remains stoppable via the owned group.
+                result = subprocess.run(probe, capture_output=True, text=True, timeout=spec['timeout'])
+                report['runtime_identity'] = {
+                    'command':probe, 'exit_code':result.returncode, 'stdout':result.stdout,
+                    'stderr':result.stderr, 'executable':GPUQueue._file_artifact(Path(probe[0]))}
+                if result.returncode:
+                    report.update(status='failed', error=f'runtime identity command exited with code {result.returncode}',
+                                  finished_at=time.time(), exit_code=result.returncode)
+                    atomic_write(path, report)
+                    return result.returncode if result.returncode > 0 else 128 - result.returncode
+                report['phase'] = 'validation-invalidated'
+                validate_target()
+                os.makedirs(spec['output_dir'], exist_ok=True)
         report.update(phase='launch')
         atomic_write(path, report)
         # Stay in the worker-owned process group so its Stop/shutdown still owns every child.

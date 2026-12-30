@@ -1267,6 +1267,13 @@ class GPUQueue:
         retired = []
         try:
             with self._coordination_lock():
+                # Normal starts-only pauses permit direct use. An installer
+                # must let the worker take gpu.lock for startup recovery
+                # without admitting a lease before the coordinated resume.
+                if (self._read_pause_state_locked() or {}).get("contention_class") == "dispatch-maintenance":
+                    if raise_on_blocked:
+                        raise RuntimeError("dispatch maintenance blocks external lease claim")
+                    return None
                 if any((self.queue_dir / "running").iterdir()):
                     if raise_on_blocked:
                         raise RuntimeError(
@@ -1792,6 +1799,7 @@ class GPUQueue:
             if CAPABILITY not in request.required_worker_capabilities:
                 request.required_worker_capabilities.append(CAPABILITY)
         if request.performance_window is not None:
+            performance_admission.check_measurement_type(request.job_type)
             if not isinstance(request.performance_window, str) or not request.performance_window.strip():
                 raise ValueError('performance_window must be a nonblank reason')
             if performance_window.CAPABILITY not in request.required_worker_capabilities:
@@ -2632,7 +2640,10 @@ class GPUQueue:
                     state.error_message = str(exc)
                     state.exit_code = -1
 
-            if state.status == JobStatus.RUNNING and runtime_cmd:
+            # A confirmed probe belongs to the worker-owned, cancellable group,
+            # not an untracked subprocess between taking Start and spawning it.
+            controlled_probe = runtime_cmd if confirmed_offer is not None else None
+            if state.status == JobStatus.RUNNING and runtime_cmd and not controlled_probe:
                 try:
                     probe = subprocess.run(
                         runtime_cmd,
@@ -2682,7 +2693,8 @@ class GPUQueue:
                     from .cancellation import read_request as read_cancellation
                     if read_cancellation(job_dir, state):
                         raise RuntimeError('Cancelled before workload launch')
-                    os.makedirs(request.output_dir, exist_ok=True)
+                    if not controlled_probe:
+                        os.makedirs(request.output_dir, exist_ok=True)
                     if request.performance_window is not None:
                         # Preserve old decisions in performance-deferrals/, but never
                         # let recovery mistake one for this newly dispatched attempt.
@@ -2702,7 +2714,8 @@ class GPUQueue:
                             child_options['pass_fds']=(ready_read,)
                         if confirmed_offer is not None:
                             launch_cmd = performance_window.runner_command(
-                                job_dir, request, cmd, job_timeout, confirmed_offer=confirmed_offer)
+                                job_dir, request, cmd, job_timeout, confirmed_offer=confirmed_offer,
+                                runtime_probe=controlled_probe)
                         elif request.performance_window is not None:
                             launch_cmd = performance_window.runner_command(job_dir, request, cmd, job_timeout)
                         with self._coordination_lock():
@@ -2956,6 +2969,8 @@ class GPUQueue:
             if request.performance_window is not None and proc is not None:
                 try:
                     performance_report = performance_window.read_receipt(job_dir / 'performance-window.json', request)
+                    if controlled_probe:
+                        runtime_identity = performance_report.pop('runtime_identity', None)
                     if (performance_report['status'] == 'deferred' and not ownership_unresolved
                             and state.failure_phase == 'execution'
                             and state.exit_code == performance_window.DEFER_EXIT
@@ -2990,7 +3005,8 @@ class GPUQueue:
                             dest_status = 'failed'
                         elif performance_report['status'] != 'complete':
                             state.status = JobStatus.FAILED
-                            state.failure_phase = 'performance_window_' + performance_report['phase']
+                            state.failure_phase = ('runtime_identity' if performance_report['phase'] == 'runtime_identity'
+                                                   else 'performance_window_' + performance_report['phase'])
                             state.error_message = performance_report.get('error') or 'Performance measurement cancelled before launch'
                             dest_status = 'failed'
                 except (OSError, ValueError, KeyError, TypeError) as error:

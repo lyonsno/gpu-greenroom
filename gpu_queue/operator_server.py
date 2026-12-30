@@ -246,7 +246,7 @@ function askRequeue(id){
 }
 function performanceWindow(j){
   if(!j.performance_window_reason)return '';
-  const p=j.performance_window,labels={waiting:'Waiting for your confirmation',confirmed:'Confirmed; command not started',running:'Measuring',complete:'Command finished',cancelled:'Cancelled before command',failed:'Failed',interrupted:'Interrupted',unverified:'Unverified'};
+  const p=j.performance_window,labels={waiting:'Waiting for your confirmation',confirmed:p?.phase==='runtime_identity'?'Checking runtime; measurement not started':'Confirmed; command not started',running:'Measuring',complete:'Command finished',cancelled:'Cancelled before command',failed:'Failed',interrupted:'Interrupted',unverified:'Unverified'};
   const deferred=j.status==='deferred'&&j.performance_deferral;
   const offer=j.status==='pending'&&j.performance_offer;
   const parkedPhase=offer&&({blocked:offer.reason||'Waiting for an eligible worker',waiting:'Waiting for your confirmation · Not holding the GPU',queued:'Queued for confirmation',start:'Confirmed for next slot',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status];

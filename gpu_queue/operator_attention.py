@@ -270,28 +270,43 @@ def start(root, monitor_url, *, notices=True):
         marker = root/'operator-attention'/(item['id']+'.notice.json')
         withdrawn = False
 
-        def answered():
+        def matches(offer):
+            return (offer and offer.get('attempt_id') == item['attempt_id']
+                    and offer.get('request_digest') == item['request_digest']
+                    and offer.get('job_id') == item['job_id'])
+
+        def shared_answer():
+            # A web answer may have dispatched, finished or been retired while
+            # the native response was returning. Match the displayed attempt.
+            with GPUQueue(root)._coordination_lock():
+                for state in ('pending', 'running', 'done', 'failed', 'cancelled'):
+                    job = root/state/item['job_id']
+                    for candidate in (job/performance_admission.OFFER,
+                                      job/'performance-offers'/(item['attempt_id']+'.json')):
+                        offer = load(candidate)
+                        if matches(offer):
+                            return offer.get('decision', {}).get('action')
+            return None
+
+        def current():
             if stop.is_set() or dispatch.policy(root)['schema'] != dispatch.PERFORMANCE_SCHEMA:
-                return True
-            offer = performance_admission.read_offer(path)
-            return (not offer or offer['attempt_id'] != item['attempt_id']
-                    or offer['request_digest'] != item['request_digest'] or 'decision' in offer)
+                return False
+            offer = load(path/performance_admission.OFFER)
+            return matches(offer) and 'decision' not in offer
 
         def settled(*, already_open=True):
             nonlocal withdrawn
-            if withdrawn or answered():
+            if withdrawn:
                 return True
-            _, actionable = performance_admission.plan(root, dispatch.policy(root))
-            if actionable == path and performance_admission.can_prompt(
-                    root, running=any((root/'running').iterdir()), paused=(root/'paused').exists(),
-                    lease_blocker=lease_controls.observe(root)[1], already_open=already_open):
-                return False
-            # CF returns False for a programmatic dismissal too. Latch withdrawal
-            # so an intervening release cannot turn it into an operator cancel.
-            if answered():
-                return True
-            withdrawn = True
-            spec['withdrawn'] = True
+            if current():
+                _, actionable = performance_admission.plan(root, dispatch.policy(root))
+                if actionable == path and performance_admission.can_prompt(
+                        root, running=any((root/'running').iterdir()), paused=(root/'paused').exists(),
+                        lease_blocker=lease_controls.observe(root)[1], already_open=already_open):
+                    return False
+            if not shared_answer():
+                withdrawn = True
+                spec['withdrawn'] = True
             return True
 
         spec = {'job_id':item['job_id'], 'owner':item.get('agent_id'),
@@ -300,7 +315,9 @@ def start(root, monitor_url, *, notices=True):
         try:
             while not settled(already_open=False):
                 reply = performance_window._native_prompt(spec, message, check_answer=settled)
-                if reply is None or withdrawn or answered():
+                # Programmatic dismissal can return False; an actual Start
+                # must get a result even when the offer has just disappeared.
+                if reply is None or withdrawn or (reply is not True and not current()):
                     return
                 defer = isinstance(reply, dict) and 'defer_minutes' in reply
                 action = 'defer' if defer else 'start' if reply is True else 'cancel'
@@ -309,14 +326,18 @@ def start(root, monitor_url, *, notices=True):
                         request_digest=item['request_digest'], attempt_id=item['attempt_id'],
                         request_id=uuid.uuid4().hex, source='native', action=action,
                         defer_minutes=reply['defer_minutes'] if defer else 5)
-                except ValueError as error:
+                except (ValueError, OSError) as error:
+                    if shared_answer() == 'start':
+                        return
                     message = str(error)
+                    if action == 'start':
+                        message += ' This Start was not accepted. You can keep using Chrome.'
                     rejection = {'action':action, 'reason':message, 'at':time.time()}
                     dispatch.atomic_write(marker, {**load(marker), 'rejected_answer':rejection})
                     if not defer:
-                        if not answered():
-                            performance_window._native_prompt({**spec, 'admission_error':True}, message,
-                                                              check_answer=answered)
+                        performance_window._native_prompt(
+                            {**spec, 'admission_error':True}, message,
+                            check_answer=lambda: stop.is_set() or shared_answer() == 'start')
                         return
                     continue
                 return

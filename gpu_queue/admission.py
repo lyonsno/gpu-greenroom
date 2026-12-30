@@ -374,6 +374,12 @@ def program_identity(program):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def directory_identity(path):
+    # Directory contents can change; the actual directory may not.
+    info = Path(path).stat()
+    return [info.st_dev, info.st_ino]
+
+
 def check_program(argv, binding):
     program = binding['executable']
     if argv[0] != program or program_identity(program) != binding['program_identity']:
@@ -396,7 +402,8 @@ def launch_binding(path, request, job_types, launch):
     program = executable(launch.argv, cwd, {'PATH': search})
     # Do not search PATH again after the probe (which may change the result).
     launch.argv[0] = program
-    binding = {'cwd':str(cwd), 'executable':program, 'program_identity':program_identity(program)}
+    binding = {'cwd':str(cwd), 'directory_identity':directory_identity(cwd),
+               'executable':program, 'program_identity':program_identity(program)}
     probe = launch.config.get('runtime_identity_cmd')
     if probe is not None:
         probe[0] = executable(probe, cwd, {'PATH': search})
@@ -414,6 +421,8 @@ def check_launch(path, binding):
     program = Path(binding['executable'])
     if not cwd.is_dir() or not os.access(cwd, os.X_OK):
         raise ValueError(f'validated input directory is unavailable: {cwd}')
+    if directory_identity(cwd) != binding.get('directory_identity'):
+        raise ValueError('confirmed working directory changed before launch')
     if not program.is_file() or not os.access(program, os.X_OK):
         raise ValueError(f'validated input is not executable: {program}')
     check_program([binding['executable']], binding)

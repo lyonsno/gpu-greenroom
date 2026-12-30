@@ -1246,3 +1246,191 @@ def test_only_prestart_withdrawal_updates_existing_dialog(monkeypatch, withdrawn
         assert 'Start measurement' not in labels[labels.index('Greenroom: keep working'):]
     else:
         cf.CFUserNotificationCancel.assert_called_once_with(20)
+
+
+@pytest.mark.parametrize('when', ['answer', 'probe'])
+def test_confirmation_binds_working_directory(tmp_path, monkeypatch, when):
+    queue = enabled(tmp_path)
+    for folder in ('a', 'b'):
+        (tmp_path/folder).mkdir()
+        (tmp_path/folder/'measure.py').write_text('from pathlib import Path; Path("ran").touch()')
+    active = tmp_path/'active'
+    active.symlink_to('a')
+    replacement = tmp_path/'replacement'
+    replacement.symlink_to('b')
+    config = {'cmd':[sys.executable, 'measure.py'], 'cwd':str(active)}
+    if when == 'probe':
+        config['runtime_identity_cmd'] = [
+            sys.executable, '-c', f'import os; os.replace({str(replacement)!r}, {str(active)!r})']
+    path = queue.submit(JobRequest(job_type='registered', input_path='', performance_window='timing'))
+    notices = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notices)
+    assert not queue.run_one({'registered':config})
+    offer = performance_admission.read_offer(path)
+    if when == 'answer':
+        replacement.replace(active)
+        with pytest.raises(ValueError, match='directory'):
+            performance_admission.answer(queue, **answer_args(offer), source='native')
+        assert not visible_prompts(queue)
+        return
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    assert queue.run_one({'registered':config})
+    assert active.samefile(tmp_path/'b') and not (active/'ran').exists()
+    failed = queue.queue_dir/'failed'/path.name
+    receipt = json.loads((failed/'receipt.json').read_text())
+    assert receipt['performance_window']['workload_started'] is False
+    assert receipt['performance_window']['attempt_id'] == offer['attempt_id']
+    assert notices.call_count == 1
+
+
+@pytest.mark.parametrize('transition', ['retire', 'cancel', 'web', 'web-finished'])
+@pytest.mark.parametrize('while_open', [True, False])
+def test_native_result_crosses_offer_loss(tmp_path, monkeypatch, transition, while_open):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'ran', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    specs, threads = [], []
+    entered = threading.Event()
+
+    def prompt(spec, message=None, *, check_answer):
+        specs.append(spec)
+        if spec.get('admission_error'):
+            assert not check_answer()
+            return None
+        threads.append(threading.current_thread())
+        entered.set()
+        assert not check_answer()
+        if transition == 'retire':
+            performance_admission.withdraw_worker(queue)
+        elif transition == 'cancel':
+            assert queue.cancel(job.job_id)
+        else:
+            performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+            if transition == 'web-finished':
+                assert queue.run_one({})
+        if while_open:
+            assert check_answer()
+            return False  # Programmatic dismissal, never an explicit Cancel.
+        return True
+
+    monkeypatch.setattr(performance_window, '_native_prompt', prompt)
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert entered.wait(5)
+        threads[0].join(5)
+        assert not threads[0].is_alive()
+        marker = queue.queue_dir/'operator-attention'/('performance-offer-'+offer['attempt_id']+'.notice.json')
+        result = json.loads(marker.read_text())
+        assert 'error' not in result
+        if transition.startswith('web'):
+            assert len(specs) == 1 and not specs[0].get('withdrawn')
+            assert 'rejected_answer' not in result
+            actual = path if transition == 'web' else queue.queue_dir/'done'/path.name
+            assert performance_admission.read_offer(actual)['decision']['action'] == 'start'
+        elif while_open:
+            assert len(specs) == 1 and specs[0].get('withdrawn')
+            assert 'withdrawn_at' in result
+        else:
+            assert len(specs) == 2 and specs[1]['admission_error']
+            assert result['rejected_answer']['action'] == 'start'
+        if transition == 'retire':
+            assert 'decision' not in performance_admission.read_offer(path)
+        if transition == 'cancel':
+            assert (queue.queue_dir/'cancelled'/job.job_id).exists()
+    finally:
+        stop.set()
+
+
+@pytest.mark.parametrize('structured', [True, False])
+def test_external_ticket_cannot_request_measurement(tmp_path, structured):
+    queue = enabled(tmp_path)
+    request = JobRequest(job_type='external-lease-admission', input_path='', performance_window='timer')
+    if structured:
+        request.command_argv = [sys.executable, '-V']
+    with pytest.raises(ValueError, match='external-lease-admission'):
+        queue.submit(request)
+    assert external_claim(queue.queue_dir)['status'] == 'held'
+
+
+def test_persisted_external_measurement_fails_before_offer(tmp_path):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'never', performance=True)
+    job.job_type = 'external-lease-admission'
+    (path/'request.json').write_text(job.to_json())
+    assert queue.run_one({})
+    assert not visible_prompts(queue)
+    receipt = json.loads((queue.queue_dir/'failed'/job.job_id/'receipt.json').read_text())
+    assert receipt['execution_started'] is False and 'external-lease-admission' in receipt['error_message']
+    assert external_claim(queue.queue_dir)['status'] == 'held'
+
+
+def test_maintenance_admission_survives_execution_lock_release(tmp_path):
+    import os
+    queue = enabled(tmp_path)
+    def claim():
+        return queue.claim_lease(owner='test', pid=os.getpid(), agent_id='test', repo_root=str(tmp_path),
+            effective_route='test', backend='test', device='cpu', profile='test', supports_checkpoints=False,
+            interruptible=False, raise_on_blocked=False)
+
+    with queue._try_execution_lock():
+        pause = queue.pause(owner='test', contention_class='dispatch-maintenance')
+        assert claim() is None
+    assert queue.is_paused() and claim() is None
+    queue.resume(epoch=pause['epoch'], owner='test')
+    ordinary = queue.pause(owner='test')
+    lease = claim()
+    assert lease is not None
+    queue.release_lease(lease.lease_id, released_by='test', reason='finished')
+    queue.resume(epoch=ordinary['epoch'], owner='test')
+
+
+@pytest.mark.parametrize('result', ['ok', 'failed', 'deadline', 'cancel'])
+def test_runtime_probe_belongs_to_controlled_job(tmp_path, monkeypatch, result):
+    from tests.test_cancellation import cancel, wait_until
+    queue = enabled(tmp_path)
+    notices = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notices)
+    probe = [sys.executable, '-c',
+             'from pathlib import Path; import time; print("identity"); Path("checking").touch()\n'
+             'while not Path("release").exists(): time.sleep(.02)\n'
+             f'raise SystemExit({7 if result == "failed" else 0})']
+    registry = {'probe': {'cmd':[sys.executable, '-c', 'from pathlib import Path; Path("ran").touch()'],
+                          'cwd':str(tmp_path), 'runtime_identity_cmd':probe,
+                          'timeout':1 if result == 'deadline' else None}}
+    job = JobRequest(job_type='probe', input_path='', performance_window='probe')
+    path = queue.submit(job)
+    assert not queue.run_one(registry)
+    assert not (tmp_path/'checking').exists()
+    offer = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(queue.run_one, registry)
+        try:
+            wait_until(lambda: (tmp_path/'checking').exists())
+            state = queue.get_job(job.job_id)
+            assert state.child_process_group and state.child_start_identity
+            current = queue.queue_dir/'running'/job.job_id
+            proof = performance_window.read_receipt(current/'performance-window.json', job)
+            assert proof['phase'] == 'runtime_identity' and not proof['workload_started']
+            assert not (tmp_path/'ran').exists()
+            assert not notices.called
+            if result == 'cancel':
+                assert cancel(queue, job, status='running', started=state.started_at)['status'] == 'cancelling'
+            if result in ('deadline', 'cancel'):
+                wait_until(worker.done)
+        finally:
+            (tmp_path/'release').touch()
+        assert worker.result()
+    assert notices.call_count == 1
+    terminal = 'done' if result == 'ok' else 'cancelled' if result == 'cancel' else 'failed'
+    receipt = json.loads((queue.queue_dir/terminal/job.job_id/'receipt.json').read_text())
+    assert (tmp_path/'ran').exists() is (result == 'ok')
+    if result in ('ok', 'failed'):
+        assert receipt['runtime_identity']['stdout'] == 'identity\n'
+        assert receipt['runtime_identity']['exit_code'] == (0 if result == 'ok' else 7)
+        assert receipt['runtime_identity']['executable']['sha256']
+    if result in ('failed', 'deadline'):
+        assert receipt['failure_phase'] == 'runtime_identity'
+        assert receipt['performance_window']['workload_started'] is False

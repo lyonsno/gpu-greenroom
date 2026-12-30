@@ -101,6 +101,11 @@ claim entry points to the same revision. Verify the actual running sources,
 retire old processes, and check the installed client against an accepted
 measurement in a separate queue before reopening admission. Preserve queue
 data and policy; retain the prior installation for coordinated rollback.
+For the startup handoff use a pause with contention class
+`dispatch-maintenance`: it excludes direct lease acquisition by upgraded
+clients even after the execution lock is released for worker recovery.
+Verify the recovered services before resuming that exact pause. Ordinary
+pauses still permit direct leases.
 Do not enable this arrangement with unaccounted or mixed-version callers.
 
 The native dialog and authenticated console show one question, bound to
@@ -117,6 +122,13 @@ slot. The worker rechecks the command and its inputs before execution.
 A pause that blocks the job or a policy change withdraws an unused Start;
 the worker will need a new confirmation. Confirmation is not evidence of
 GPU quietness.
+
+A registered runtime identity check is the first controlled command after
+Start, not a background check while you decide. The monitor distinguishes
+that check from measurement. Cancel covers both. A configured timeout applies
+to the check and to the measurement separately; neither has an implicit
+deadline. Failure of the check prevents measurement. External lease tickets
+are for polling clients, and cannot request worker measurements.
 
 **Remind me later** retains the question's place without reserving execution.
 Later measurements wait behind the reminder, including Quick submissions.

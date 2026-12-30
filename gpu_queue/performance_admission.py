@@ -234,6 +234,12 @@ def _worker_blocker(path, offer):
     return None
 
 
+def check_measurement_type(job_type):
+    from .external_admission import JOB_TYPE
+    if job_type == JOB_TYPE:
+        raise ValueError(f'{JOB_TYPE} belongs to the lease client, not a worker measurement')
+
+
 def _worker_offer(job, claimant, min_free, job_types):
     from .queue import GPUQueue, required_worker_capabilities
     missing = required_worker_capabilities(job).difference(claimant['capabilities'])
@@ -294,7 +300,10 @@ def plan(root, config):
     runnable, slot = _next(root, config)
     if not slot:
         return runnable, None
-    path, _, _, offer = slot
+    path, job, _, offer = slot
+    from .external_admission import JOB_TYPE
+    if job.job_type == JOB_TYPE:
+        return runnable, None
     if offer and offer.get('decision', {}).get('action') == 'start':
         # Read paths cannot release a Start, even if its issuer has died.
         return [(path, offer), *runnable], None
@@ -324,6 +333,10 @@ def advance_locked(root, config, claimant, min_free, job_types, retired):
     if not slot:
         return ordinary, None
     path, job, digest, offer = slot
+    try:
+        check_measurement_type(job.job_type)
+    except ValueError as error:
+        raise admission.InvalidPendingInput(path, job, error) from error
     worker = _worker_offer(job, claimant, min_free, job_types)
     issuer = (offer or {}).get('worker')
     decision = (offer or {}).get('decision', {})
