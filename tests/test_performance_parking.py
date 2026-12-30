@@ -270,7 +270,7 @@ def test_parked_native_dialog_only_cancels_on_explicit_cancel(monkeypatch, flags
         return 0
     cf.CFUserNotificationReceiveResponse.side_effect = response
     monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
-    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
     monkeypatch.setattr(performance_window.ctypes.c_void_p, 'in_dll', lambda *_: Mock(value=100))
     spec = {'job_id': 'test', 'reason': 'measure', 'route': 'fixture', 'parked': True}
     assert performance_window._native_prompt(spec) is reply

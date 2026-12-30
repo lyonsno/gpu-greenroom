@@ -131,7 +131,7 @@ def test_native_notice_uses_one_way_api_without_waiting_for_response(monkeypatch
     cf.CFStringCreateWithCString.side_effect = [10, 11, 12]
     cf.CFUserNotificationDisplayNotice.return_value = 0
     monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
-    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
     native.native_function('Measurement finished', 'Processes stopped', 1)
     cf.CFUserNotificationDisplayNotice.assert_called_once_with(0, 1, None, None, None, 10, 11, 12)
     cf.CFUserNotificationDisplayAlert.assert_not_called()
@@ -179,7 +179,7 @@ def test_native_notice_failure_releases_strings_and_is_visible(monkeypatch, nati
     cf.CFStringCreateWithCString.side_effect = [10, None] if failure == 'partial-string' else [10, 11, 12]
     cf.CFUserNotificationDisplayNotice.return_value = 7
     monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
-    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
     with pytest.raises((OSError, RuntimeError)):
         native.native_function('Measurement finished', 'Processes stopped', 1)
     assert cf.CFRelease.call_count == (1 if failure == 'partial-string' else 3)

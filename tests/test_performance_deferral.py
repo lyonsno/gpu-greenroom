@@ -110,7 +110,7 @@ def test_native_prompt_has_editable_default_and_returns_exact_text(monkeypatch):
     cf.CFStringCreateWithCString.return_value = 10
     cf.CFUserNotificationCreate.return_value = 20
     monkeypatch.setattr(performance_window.ctypes.c_void_p, 'in_dll', lambda *_: Mock(value=100))
-    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
     monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
     def receive(*args):
         args[-1]._obj.value = 2

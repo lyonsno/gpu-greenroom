@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-from . import dispatch, gc, runtime_hints
+from . import dispatch, gc, performance_window, runtime_hints
 from .models import JobRequest
 
 CAPABILITY = 'command-preflight.v1'
@@ -267,6 +267,7 @@ def validate(queue, request, preflight):
             env.update(request.command_env or {})
             env = {k: v for k, v in env.items() if not k.startswith('GPU_GREENROOM_')}
             env.update(GPU_GREENROOM_VALIDATION_MODE='cpu-only', GPU_GREENROOM_VALIDATION_OUTPUT=str(result_path))
+            performance_window.inherit_ui_isolation(env)
             stdin = json.dumps({'schema': 'gpu-greenroom.preflight-input.v1',
                                 'request_digest': report['request_digest'], 'request': json.loads(request.to_json())})
             with (directory / 'stdout.log').open('wb') as stdout, (directory / 'stderr.log').open('wb') as stderr:

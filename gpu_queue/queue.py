@@ -2550,6 +2550,7 @@ class GPUQueue:
                 run_env = {**os.environ, **job_env}
             if run_env is None:
                 run_env=dict(os.environ)
+            performance_window.inherit_ui_isolation(run_env)
             run_env.pop('GPU_GREENROOM_CONTEXT',None)
             run_env.pop('GPU_GREENROOM_READY_FD',None)
             run_env.pop('GPU_GREENROOM_RESUME_CHECKPOINT',None)

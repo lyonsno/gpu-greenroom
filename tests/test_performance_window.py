@@ -111,7 +111,7 @@ def test_native_response_is_exact_and_cfstrings_released(monkeypatch, response, 
         return 20
     cf.CFUserNotificationCreate.side_effect = create
     monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
-    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
     assert performance_window.native_dialog({'job_id': 'one', 'owner': 'owner', 'route': 'route', 'reason': 'timing'}) is confirmed
     assert cf.CFRelease.call_count == 11
     assert cf.CFDictionarySetValue.call_count == 7
@@ -209,7 +209,7 @@ def test_native_api_error_and_unsupported_host_refuse(monkeypatch):
     cf.CFStringCreateWithCString.return_value = 10
     monkeypatch.setattr(performance_window.ctypes.c_void_p, 'in_dll', lambda *_: Mock(value=100))
     cf.CFUserNotificationReceiveResponse.return_value = 7
-    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
     with pytest.raises(OSError):
         performance_window.native_dialog(value)
     assert cf.CFRelease.call_count == 11
