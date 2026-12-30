@@ -15,7 +15,8 @@ from gpu_queue.job_controls import eligible_retry
 from gpu_queue.models import JobRequest
 from gpu_queue.operator_attention import snapshot, start
 from gpu_queue.operator_server import make_handler, queue_snapshot
-from gpu_queue.queue import GPUQueue
+from gpu_queue.queue import GPUQueue, worker_identity
+from tests.test_job_controls import act
 from tests.test_external_admission import call as external_claim
 
 
@@ -184,6 +185,109 @@ def test_no_quiet_prompt_while_execution_lock_is_busy(tmp_path):
             performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)),
                                          source='native')
     assert visible_prompts(queue) == [job.job_id]
+
+
+def test_idle_worker_poll_does_not_retire_an_open_dialog(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, pending = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    before = performance_admission.read_offer(pending)
+    opened, release = threading.Event(), threading.Event()
+    checks, calls = [], []
+
+    def prompt(spec, message, *, check_answer):
+        calls.append(check_answer)
+        opened.set()
+        release.wait(10)
+        return None
+
+    # Observe a real empty poll while the worker still owns its inspection flock.
+    order = performance_admission.ordered
+    def observe(*args, **kwargs):
+        choices = order(*args, **kwargs)
+        if not choices:
+            checks.append(calls[0]())
+        return choices
+
+    monkeypatch.setattr(performance_window, '_native_prompt', prompt)
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert opened.wait(5)
+        monkeypatch.setattr(performance_admission, 'ordered', observe)
+        assert not queue.run_one({})
+        assert checks == [False]
+        assert performance_admission.read_offer(pending) == before
+        assert visible_prompts(queue) == [job.job_id]
+    finally:
+        stop.set()
+        release.set()
+
+
+@pytest.mark.parametrize('placement,index', [('previous',0),('second',1),('end',2)])
+def test_operator_restores_measurements_in_requested_order(tmp_path, placement, index):
+    queue = enabled(tmp_path)
+    old, _ = submit(queue, tmp_path/'old', performance=True)
+    queue.cancel(old.job_id)
+    a, first = submit(queue, tmp_path/'a', performance=True)
+    b, _ = submit(queue, tmp_path/'b', performance=True)
+    assert not queue.run_one({})
+    performance_admission.answer(queue, **answer_args(performance_admission.read_offer(first), 'defer'),
+                                 source='operator-console')
+    result = act(queue, queue.queue_dir/'cancelled'/old.job_id, 'requeue', placement=placement)
+    expected = [a.job_id, b.job_id]
+    expected.insert(index, result['new_job_id'])
+    assert [p.name for p in performance_admission.dispatch.pending_order(queue.queue_dir)] == expected
+    assert not queue.run_one({})
+    assert visible_prompts(queue) == ([] if index else expected[:1])
+    if index:
+        queue.cancel(a.job_id)
+        expected.remove(a.job_id)
+        assert not queue.run_one({})
+    assert visible_prompts(queue) == expected[:1]
+    record = performance_admission.read_offer(queue.queue_dir/'pending'/expected[0])
+    performance_admission.answer(queue, **answer_args(record), source='operator-console')
+    assert queue.run_one({})
+    assert (queue.queue_dir/'done'/expected[0]).exists()
+
+
+def test_incompatible_worker_leaves_measurement_passive_and_ordinary_work_flows(tmp_path):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measure', performance=True)
+    worker = worker_identity()
+    worker['capabilities'].remove(performance_window.CAPABILITY)
+    assert not queue.run_one({}, claimant=worker)
+    assert not visible_prompts(queue)
+    row = queue_snapshot(queue, 'active')['jobs'][0]
+    assert performance_window.CAPABILITY in row['performance_offer']['reason']
+    submit(queue, tmp_path/'ordinary')
+    assert queue.run_one({}, claimant=worker) and (tmp_path/'ordinary').exists()
+    assert not queue.run_one({})
+    assert visible_prompts(queue) == [job.job_id]
+    offer = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    submit(queue, tmp_path/'ordinary2')
+    assert queue.run_one({}, claimant=worker) and (tmp_path/'ordinary2').exists()
+    assert not (tmp_path/'measure').exists()
+
+
+def test_worker_headroom_guard_precedes_prompt(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    submit(queue, tmp_path/'measure', performance=True)
+    monkeypatch.setenv('GPU_GREENROOM_MIN_FREE_BYTES', str(2**60))
+    assert not queue.run_one({})
+    assert not visible_prompts(queue)
+    assert queue.is_paused()
+
+
+def test_departed_worker_is_not_an_actionable_offer(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    _, path = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    monkeypatch.setattr(GPUQueue, '_process_start_identity', staticmethod(lambda pid: 'other-process'))
+    assert not visible_prompts(queue)
+    with pytest.raises(ValueError, match='worker'):
+        performance_admission.answer(queue, **answer_args(offer), source='operator-console')
 
 
 def test_lost_slot_records_actual_native_failure_without_reprompting(tmp_path, monkeypatch):

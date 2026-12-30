@@ -184,7 +184,7 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
     if error_message:
         message += '\n\n' + error_message
     if spec.get('parked'):
-        message += '\n\nThe GPU is available now. Other jobs can run while you decide.'
+        message += '\n\nThis measurement is next in Greenroom. Other jobs can run while you decide.'
     if spec.get('attention_url'):
         message = (f"Job: {spec['job_id']}\nOwner: {spec.get('owner') or 'not recorded'}\n\n"
                    f"{spec['reason']}\n\nAn owner notice was saved first; Greenroom shows its delivery status. This alert does not stop the job. "

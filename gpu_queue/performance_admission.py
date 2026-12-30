@@ -4,7 +4,9 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import time
 import uuid
 
@@ -64,12 +66,14 @@ def _binding(root, config):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def _offer(path, digest, prior):
+def _offer(path, digest, prior, worker=None):
     if prior:
         history = path / 'performance-offers' / (prior['attempt_id'] + '.json')
         dispatch.atomic_write(history, prior)
     value = {'schema': SCHEMA, 'job_id': path.name, 'request_digest': digest,
              'attempt_id': uuid.uuid4().hex, 'offered_at': time.time()}
+    if worker is not None:
+        value['worker'] = worker
     dispatch.atomic_write(path / OFFER, value)
     return value
 
@@ -99,13 +103,46 @@ def recover_cancellations_locked(queue):
             _cancel_locked(queue, path, offer)
 
 
-def plan(root, config, *, prepare=False):
+def _worker_blocker(path, offer):
+    from .queue import GPUQueue
+    worker = (offer or {}).get('worker')
+    if not isinstance(worker, dict):
+        return 'Waiting for a current worker'
+    pid, started = worker.get('pid'), worker.get('start')
+    if (type(pid) is not int or pid < 1 or not started
+            or GPUQueue._process_start_identity(pid) != started):
+        return 'Waiting for a current worker'
+    if worker.get('blocked'):
+        return worker['blocked']
+    minimum = worker.get('min_free_bytes')
+    if type(minimum) is not int:
+        return 'Worker disk headroom requirement unavailable'
+    if minimum > 0 and shutil.disk_usage(path).free < minimum:
+        return 'Waiting for worker disk headroom'
+    return None
+
+
+def _worker_offer(request, claimant, min_free, job_types):
+    from .models import JobRequest
+    from .queue import GPUQueue, required_worker_capabilities
+    job = JobRequest.from_json(json.dumps(request))
+    missing = required_worker_capabilities(job).difference(claimant['capabilities'])
+    pid = os.getpid()
+    worker = {'pid': pid, 'start': GPUQueue._process_start_identity(pid), 'min_free_bytes': min_free}
+    if missing:
+        worker['blocked'] = 'Worker lacks ' + ', '.join(sorted(missing))
+    elif job.command_argv is None and job.job_type not in job_types:
+        worker['blocked'] = 'Worker lacks job type ' + job.job_type
+    return worker
+
+
+def plan(root, config, *, prepare=None):
     """Return runnable jobs and the single measurement eligible for a decision."""
     paths = dispatch.pending_order(root, config)
     if config['schema'] != dispatch.PERFORMANCE_SCHEMA:
         return [(path, None) for path in paths], None
     choices = {}
-    measurements = []
+    measurements = {}
     for path in paths:
         request, digest = dispatch.read_request(path / 'request.json')
         if not request.get('performance_window'):
@@ -113,32 +150,43 @@ def plan(root, config, *, prepare=False):
             continue
         offer = read_offer(path, digest=digest)
         # A reminder keeps its place even if a later measurement qualifies for Quick.
-        measurements.append((request['submitted_at'], path, digest, offer))
+        measurements[path] = (request, digest, offer)
     actionable = None
     if measurements:
-        _, path, digest, offer = min(measurements)
+        from .job_controls import order
+        fifo = sorted(measurements, key=lambda p: (measurements[p][0]['submitted_at'], p))
+        path = order(root, fifo, config)[0]
+        request, digest, offer = measurements[path]
         decision = offer.get('decision', {}) if offer else {}
-        if decision.get('action') == 'start' and decision['admission'] == _binding(root, config):
+        worker = _worker_offer(request, *prepare) if prepare else None
+        changed = prepare and (not offer or offer.get('worker') != worker)
+        if (decision.get('action') == 'start' and decision['admission'] == _binding(root, config)
+                and not changed and not _worker_blocker(path, offer)):
             choices[path] = offer
         elif not decision or decision.get('action') == 'start' or (
                 decision.get('action') == 'defer' and decision['deferred_until'] <= time.time()):
             # Test the exact proposed slot without letting the offer affect ordinary fairness.
             proposed = dispatch.pending_order(root, config, eligible=set(choices) | {path})
             if proposed and proposed[0] == path:
-                actionable = path
-                if prepare and (offer is None or decision):
-                    _offer(path, digest, offer)
+                if prepare and (changed or decision):
+                    offer = _offer(path, digest, offer, worker)
+                if offer and not _worker_blocker(path, offer):
+                    actionable = path
     return [(p, choices[p]) for p in dispatch.pending_order(root, config, eligible=choices)], actionable
 
 
-def ordered(root, config, *, prepare=False):
+def ordered(root, config, *, prepare=None):
     return plan(root, config, prepare=prepare)[0]
 
 
-def can_prompt(root, *, running, paused, lease_blocker):
+def can_prompt(root, *, running, paused, lease_blocker, already_open=False):
     """Read-only availability check. Only the worker claims execution."""
     if running or paused or lease_blocker:
         return False
+    # An empty worker poll takes flock too. An open dialog follows actual
+    # claims, not that transient probe. Start still checks exclusive access.
+    if already_open:
+        return True
     try:
         with (root / 'gpu.lock').open('rb') as probe:
             fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -153,6 +201,9 @@ def offer_projection(root, path, config, *, digest):
         return None
     decision = offer.get('decision') or {}
     state = decision.get('action', 'waiting')
+    if state in ('waiting', 'start') and (blocker := _worker_blocker(path, offer)):
+        return {'attempt_id': offer['attempt_id'], 'offered_at': offer['offered_at'],
+                'status': 'blocked', 'reason': blocker, 'deferred_until': None}
     if state == 'start' and _binding(root, config) != decision['admission']:
         state = 'reconfirming'
     return {'attempt_id': offer['attempt_id'], 'offered_at': offer['offered_at'],
@@ -198,6 +249,8 @@ def answer(queue, *, job_id, request_digest, attempt_id, request_id, action, sou
                 raise ValueError('GPU busy with another job. The measurement is still queued.')
             if queue.is_paused() or queue._external_execution_blocked_locked():
                 raise ValueError('Measurement is not next: queue paused or external holder')
+            if blocker := _worker_blocker(pending, offer):
+                raise ValueError('Measurement not next: ' + blocker)
             _, actionable = plan(root, config)
             if actionable != pending:
                 raise ValueError('Measurement is not next: earlier work has priority. The measurement is still queued.')

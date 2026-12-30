@@ -277,14 +277,14 @@ def start(root, monitor_url, *, notices=True):
             return (not offer or offer['attempt_id'] != item['attempt_id']
                     or offer['request_digest'] != item['request_digest'] or 'decision' in offer)
 
-        def settled():
+        def settled(*, already_open=True):
             nonlocal withdrawn
             if withdrawn or answered():
                 return True
             _, actionable = performance_admission.plan(root, dispatch.policy(root))
             if actionable == path and performance_admission.can_prompt(
                     root, running=any((root/'running').iterdir()), paused=(root/'paused').exists(),
-                    lease_blocker=lease_controls.observe(root)[1]):
+                    lease_blocker=lease_controls.observe(root)[1], already_open=already_open):
                 return False
             # CF returns False for a programmatic dismissal too. Latch withdrawal
             # so an intervening release cannot turn it into an operator cancel.
@@ -295,7 +295,7 @@ def start(root, monitor_url, *, notices=True):
                 'route':item.get('route') or 'Measurement', 'reason':item['summary'], 'parked':True}
         message = None
         try:
-            while not settled():
+            while not settled(already_open=False):
                 reply = performance_window._native_prompt(spec, message, check_answer=settled)
                 if reply is None or withdrawn or answered():
                     return

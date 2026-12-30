@@ -2263,6 +2263,12 @@ class GPUQueue:
 
                 self._promote_due_performance_jobs()
 
+                try:
+                    min_free = int(
+                        os.environ.get("GPU_GREENROOM_MIN_FREE_BYTES", str(self.min_free_bytes))
+                    )
+                except ValueError:
+                    min_free = self.min_free_bytes
                 effective_claimant = claimant or worker_identity()
                 try:
                     dispatch_policy=dispatch.policy(self.queue_dir)
@@ -2280,7 +2286,10 @@ class GPUQueue:
                         if performance_admission.CAPABILITY not in effective_claimant.get('capabilities', []):
                             return False
                         performance_admission.recover_cancellations_locked(self)
-                        choices = performance_admission.ordered(self.queue_dir, dispatch_policy, prepare=True)
+                        choices = performance_admission.ordered(
+                            self.queue_dir, dispatch_policy,
+                            prepare=(effective_claimant, min_free, job_types),
+                        )
                         job_dir, confirmed_offer = choices[0] if choices else (None, None)
                         eligible_paths = {path for path, _ in choices}
                     else:
@@ -2290,15 +2299,12 @@ class GPUQueue:
                         {'schema':'gpu-greenroom.dispatch-error.v1','phase':'dispatch-policy','error':str(error),
                          'observed_at':time.time(),'worker':effective_claimant})
                     return False
-                if job_dir is None:
+                # A parked measurement still needs the normal disk watchdog.
+                if job_dir is None and not (
+                    dispatch_policy['schema'] == dispatch.PERFORMANCE_SCHEMA
+                    and any((self.queue_dir / 'pending').iterdir())
+                ):
                     return False
-
-                try:
-                    min_free = int(
-                        os.environ.get("GPU_GREENROOM_MIN_FREE_BYTES", str(self.min_free_bytes))
-                    )
-                except ValueError:
-                    min_free = self.min_free_bytes
                 if min_free > 0:
                     try:
                         free_bytes = shutil.disk_usage(self.queue_dir).free
@@ -2323,6 +2329,8 @@ class GPUQueue:
                         )
                         return False
 
+                if job_dir is None:
+                    return False
                 raw_request, request_digest = dispatch.read_request(job_dir / 'request.json')
                 request = JobRequest.from_json(json.dumps(raw_request))
                 try:
