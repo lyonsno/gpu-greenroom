@@ -3245,14 +3245,25 @@ class GPUQueue:
             return True
 
         finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            lock_fd.close()
-            self._notify_withdrawn_starts(retired)
-            if performance_notice is not None:
-                try:
-                    performance_window.notify_completion(*performance_notice)
-                except Exception as error:
-                    print(f'Performance notification failed: {error}', file=sys.stderr)
+            # Transfer exclusion before dropping gpu.lock. This also covers
+            # an accepted input that failed before leaving pending authority.
+            fence = None
+            try:
+                if performance_notice is not None:
+                    fence = performance_admission.release_fence(self.queue_dir)
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                lock_fd.close()
+            try:
+                self._notify_withdrawn_starts(retired)
+                if performance_notice is not None:
+                    try:
+                        performance_window.notify_completion(*performance_notice)
+                    except Exception as error:
+                        print(f'Performance notification failed: {error}', file=sys.stderr)
+            finally:
+                if fence is not None:
+                    fence.close()
 
     def recover_stale(self) -> list[str]:
         """Check for stale running jobs (process no longer alive) and move to failed.

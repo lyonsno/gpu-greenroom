@@ -88,14 +88,27 @@ performance jobs pending without taking an execution slot. Enable it through
 `dispatch-policy --config` with an otherwise unchanged policy only after the
 worker, console, and external-admission/checkpoint clients support v6. Workers
 must advertise `performance-admission.v1`; a pre-v6 reader refuses the policy
-rather than treating an unanswered offer as runnable. Quiesce current execution
-before changing the policy and retain the previous config for rollback.
+rather than treating an unanswered offer as runnable.
+
+**Upgrade all dispatch participants together, even from earlier v6 builds.**
+The v6 schema and capability describe stored requests, not scheduling
+compatibility. A previous worker or lease client can bypass an accepted
+Start. Inventory every worker, console, direct and queued lease client,
+including embedded callers. Stop old claimers and keep them stopped. At an
+idle boundary with no outstanding Start, execution or lease, hold the
+execution lock and pause new starts. Switch the worker, console and all
+claim entry points to the same revision. Verify the actual running sources,
+retire old processes, and check the installed client against an accepted
+measurement in a separate queue before reopening admission. Preserve queue
+data and policy; retain the prior installation for coordinated rollback.
+Do not enable this arrangement with unaccounted or mixed-version callers.
 
 The native dialog and authenticated console show one question, bound to
 the same job, request digest and attempt. The worker offers it when the
 measurement can go next. Other eligible work can proceed until you answer.
-While the GPU is occupied, the question is withdrawn. Closing Chrome is
-advice, not a process check.
+If another job takes the slot while you decide, keep working. The native
+prompt changes to a brief release message; the same measurement keeps its
+place and can ask again later. Closing Chrome is advice, not a process check.
 
 **Start measurement** reserves the next available dispatch only if execution
 is free at confirmation. An intervening claim leaves the measurement queued

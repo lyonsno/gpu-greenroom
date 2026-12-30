@@ -115,13 +115,22 @@ def _archive(path, offer):
     (path / OFFER).rename(history / (offer['attempt_id'] + '.json'))
 
 
-def _retire(path, offer):
+def release_fence(root):
     # Keep claims fenced until notification has been attempted, without
     # holding the execution or control lock over desktop I/O. A process exit
     # releases the fence, so a dead notifier cannot wedge the queue.
-    fence = (path.parent.parent / '.performance-withdrawal.lock').open('a')
+    fence = (root / '.performance-withdrawal.lock').open('a')
     try:
         fcntl.flock(fence, fcntl.LOCK_SH)
+        return fence
+    except BaseException:
+        fence.close()
+        raise
+
+
+def _retire(path, offer):
+    fence = release_fence(path.parent.parent)
+    try:
         _archive(path, offer)
         return {'job_id': path.name, 'attempt_id': offer['attempt_id']}, fence
     except BaseException:
@@ -184,7 +193,8 @@ def withdraw_worker(queue):
             if action == 'start':
                 retired.append(_retire(path, offer))
             elif action is None:
-                _archive(path, offer)
+                # Preserve ordering only. No issuer, launch or usable button.
+                _offer(path, offer['request_digest'], offer)
 
 
 def retire_unavailable_locked(root):

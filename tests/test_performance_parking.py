@@ -149,6 +149,7 @@ def test_busy_worker_retracts_quiet_prompt_and_refuses_stale_start(tmp_path, mon
     def prompt(spec, message, *, check_answer):
         opened.set()
         if running.wait(5) and check_answer():
+            assert spec.get('withdrawn') is True
             dismissed.set()
             return False  # CoreFoundation returns False on programmatic withdrawal.
         return None
@@ -909,7 +910,12 @@ def test_worker_shutdown_retires_its_own_offers_before_exit(tmp_path, monkeypatc
     cli.cmd_worker(SimpleNamespace(queue_dir=queue.queue_dir, poll=0))
     assert not (tmp_path/'command').exists()
     assert notices.call_count == int(accepted)
-    assert performance_admission.read_offer(path) is None
+    inactive = performance_admission.read_offer(path)
+    assert not visible_prompts(queue)
+    if accepted:
+        assert inactive is None
+    else:
+        assert 'worker' not in inactive and inactive['place_at'] == offered[0]['place_at']
     with pytest.raises(ValueError, match='changed'):
         performance_admission.answer(queue, **answer_args(offered[0]), source='native')
     assert not GPUQueue(queue.queue_dir).run_one({})
@@ -1113,3 +1119,130 @@ def test_withdrawal_fences_claims_without_holding_queue_locks(tmp_path, monkeypa
     assert observed == ['unlocked', False, 'waiting']
     assert not (tmp_path/'ordinary').exists()
     assert queue.run_one({}) and (tmp_path/'ordinary').exists()
+
+
+@pytest.mark.parametrize('competitor', ['worker', 'lease', 'ticket'])
+@pytest.mark.parametrize('fault', [False, True])
+def test_input_failure_release_before_claim(tmp_path, monkeypatch, competitor, fault):
+    import os
+    queue = enabled(tmp_path)
+    program = tmp_path / 'measurement'
+    program.symlink_to(sys.executable)
+    path = queue.submit(JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                                  command_argv=[str(program), '-V'], performance_window='test'))
+    assert not queue.run_one({})
+    performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)), source='native')
+    if competitor == 'worker':
+        submit(queue, tmp_path/'ordinary')
+    program.unlink()
+    seen = []
+
+    def compete():
+        if competitor == 'worker':
+            return GPUQueue(queue.queue_dir).run_one({})
+        if competitor == 'ticket':
+            return external_claim(queue.queue_dir)['status'] == 'held'
+        return queue.claim_lease(owner='other', pid=os.getpid(), agent_id='fixture', repo_root=str(tmp_path),
+                                 effective_route='test/other', backend='test', device='cpu',
+                                 profile='fixture', supports_checkpoints=False, interruptible=True,
+                                 raise_on_blocked=False) is not None
+
+    def notice(*args):
+        with queue._try_execution_lock(), queue._coordination_lock():
+            seen.append('unlocked')
+        seen.append(compete())
+        if fault:
+            raise OSError('notification unavailable')
+
+    monkeypatch.setattr(performance_window, 'native_notice', notice)
+    assert queue.run_one({})
+    receipt = json.loads((queue.queue_dir/'failed'/path.name/'receipt.json').read_text())
+    assert receipt['execution_started'] is False
+    assert seen == ['unlocked', False]
+    assert compete()
+    if competitor != 'worker':
+        queue.release_lease(queue.lease_status().lease_id, released_by='fixture', reason='finished')
+
+
+@pytest.mark.parametrize('quick', [True, False])
+def test_unanswered_place_survives_clean_replacement(tmp_path, quick):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from gpu_queue import cli
+    queue = enabled(tmp_path, 'two-class')
+    queue.configure_dispatch({**POLICY, 'mode': 'two-class', 'quick_routes': {
+        'test/quick': 'fixture'}}, owner='test-operator')
+    delayed = JobRequest(job_type='command', input_path='', command_argv=[sys.executable, '-V'],
+                         performance_window='delayed')
+    first, path = submit(queue, tmp_path/'first', performance=True)
+    assert not queue.run_one({})
+    original = performance_admission.read_offer(path)
+    if quick:
+        submit(queue, tmp_path/'late', performance=True, route='test/quick')
+    else:
+        queue.submit(delayed)
+    assert visible_prompts(queue) == [first.job_id]
+    queue.request_worker_shutdown()
+    with patch.object(cli, 'get_queue', return_value=queue):
+        cli.cmd_worker(SimpleNamespace(queue_dir=queue.queue_dir, poll=0))
+    replacement = GPUQueue(queue.queue_dir)
+    assert not visible_prompts(replacement)
+    with pytest.raises(ValueError, match='changed'):
+        performance_admission.answer(replacement, **answer_args(original), source='native')
+    assert not replacement.run_one({})
+    assert visible_prompts(replacement) == [first.job_id]
+    assert performance_admission.read_offer(path)['attempt_id'] != original['attempt_id']
+
+
+def test_probe_replacing_bound_target_cannot_launch(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    alias = tmp_path/'bound'
+    alias.symlink_to('/usr/bin/true')
+    program = tmp_path/'replacement'
+    program.write_text('#!/bin/sh\ntouch ran\n')
+    program.chmod(0o700)
+    probe = [sys.executable, '-c', 'import os; os.symlink("replacement","new"); os.replace("new","bound")']
+    registry = {'probe': {'cmd':[str(alias)], 'cwd':str(tmp_path), 'runtime_identity_cmd':probe}}
+    path = queue.submit(JobRequest(job_type='probe', input_path='', performance_window='probe'))
+    notices = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notices)
+    assert not queue.run_one(registry)
+    offer = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    assert queue.run_one(registry)
+    assert alias.samefile(program) and not (tmp_path/'ran').exists()
+    receipt = json.loads((queue.queue_dir/'failed'/path.name/'receipt.json').read_text())
+    assert receipt['workload_argv'][0] == str(alias)
+    assert receipt['performance_window']['workload_started'] is False
+    assert receipt['performance_window']['phase'] == 'validation-invalidated'
+    assert notices.call_count == 1
+
+
+@pytest.mark.parametrize('withdrawn', [True, False])
+def test_only_prestart_withdrawal_updates_existing_dialog(monkeypatch, withdrawn):
+    cf = Mock()
+    cf.CFStringCreateWithCString.return_value = 10
+    cf.CFUserNotificationCreate.return_value = 20
+    cf.CFUserNotificationUpdate.return_value = 0
+    cf.CFUserNotificationCancel.return_value = 0
+    cf.CFUserNotificationReceiveResponse.return_value = 0
+    monkeypatch.setattr(performance_window.ctypes.c_void_p, 'in_dll', lambda *_: Mock(value=100))
+    monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
+    spec = {'job_id':'first', 'route':'test', 'reason':'timing', 'parked':True}
+
+    def settled():
+        spec['withdrawn'] = withdrawn
+        return True
+
+    assert not performance_window._native_prompt(spec, check_answer=settled)
+    assert cf.CFUserNotificationCreate.call_count == 1
+    assert cf.CFUserNotificationUpdate.call_count == int(withdrawn)
+    assert not cf.CFUserNotificationDisplayNotice.called
+    if withdrawn:
+        assert cf.CFUserNotificationUpdate.call_args.args[0] == 20
+        labels = [call.args[1].decode() for call in cf.CFStringCreateWithCString.call_args_list]
+        assert any('keep using Chrome' in label for label in labels)
+        assert 'Start measurement' not in labels[labels.index('Greenroom: keep working'):]
+    else:
+        cf.CFUserNotificationCancel.assert_called_once_with(20)

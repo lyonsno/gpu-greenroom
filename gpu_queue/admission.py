@@ -368,6 +368,18 @@ def resolve_launch(request, job_types):
                   defaults, ignored, subs, config)
 
 
+def program_identity(program):
+    # Follow aliases for comparison, not invocation (e.g. a venv's python).
+    info = Path(program).stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def check_program(argv, binding):
+    program = binding['executable']
+    if argv[0] != program or program_identity(program) != binding['program_identity']:
+        raise ValueError('confirmed executable changed before launch')
+
+
 def launch_binding(path, request, job_types, launch):
     """Record the worker's concrete paths and a digest, never its environment."""
     if launch.cwd is not None and (not isinstance(launch.cwd, str) or not launch.cwd):
@@ -384,11 +396,12 @@ def launch_binding(path, request, job_types, launch):
     program = executable(launch.argv, cwd, {'PATH': search})
     # Do not search PATH again after the probe (which may change the result).
     launch.argv[0] = program
-    binding = {'cwd':str(cwd), 'executable':program}
+    binding = {'cwd':str(cwd), 'executable':program, 'program_identity':program_identity(program)}
     probe = launch.config.get('runtime_identity_cmd')
     if probe is not None:
         probe[0] = executable(probe, cwd, {'PATH': search})
         binding['probe_executable'] = probe[0]
+        binding['probe_identity'] = program_identity(probe[0])
     if request.command_argv is None:
         binding.update(job_type=request.job_type, definition=digest(job_types[request.job_type]),
                        from_registry=getattr(job_types, 'from_registry', False))
@@ -403,9 +416,11 @@ def check_launch(path, binding):
         raise ValueError(f'validated input directory is unavailable: {cwd}')
     if not program.is_file() or not os.access(program, os.X_OK):
         raise ValueError(f'validated input is not executable: {program}')
+    check_program([binding['executable']], binding)
     if 'probe_executable' in binding:
         probe = Path(binding['probe_executable'])
-        if not probe.is_file() or not os.access(probe, os.X_OK):
+        if (not probe.is_file() or not os.access(probe, os.X_OK)
+                or program_identity(probe) != binding['probe_identity']):
             raise ValueError(f'validated identity probe is not executable: {probe}')
     if binding.get('from_registry'):
         from .cli import _load_job_types

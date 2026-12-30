@@ -288,7 +288,10 @@ def start(root, monitor_url, *, notices=True):
                 return False
             # CF returns False for a programmatic dismissal too. Latch withdrawal
             # so an intervening release cannot turn it into an operator cancel.
+            if answered():
+                return True
             withdrawn = True
+            spec['withdrawn'] = True
             return True
 
         spec = {'job_id':item['job_id'], 'owner':item.get('agent_id'),

@@ -194,7 +194,15 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
     if error_message:
         message += '\n\n' + error_message
     if spec.get('parked'):
-        message += '\n\nThis measurement is next in Greenroom. Other jobs can run while you decide.'
+        message = (
+            'You can keep using Chrome while you decide. Stop competing GPU activity just before Start. '
+            'Only an accepted Start asks you to keep the machine quiet until the result. '
+            'If this offer disappears before you answer, keep working.\n\n'
+            f"Job: {spec['job_id']}\nOwner: {spec.get('owner') or 'not recorded'}\n"
+            f"Route: {spec['route']}\n{spec['reason']}\n\n"
+            'Other jobs can run until you start. Remind me later keeps your place.')
+        if error_message:
+            message += '\n\n' + error_message
     if spec.get('attention_url'):
         message = (f"Job: {spec['job_id']}\nOwner: {spec.get('owner') or 'not recorded'}\n\n"
                    f"{spec['reason']}\n\nAn owner notice was saved first; Greenroom shows its delivery status. This alert does not stop the job. "
@@ -245,6 +253,25 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
         response = ctypes.c_ulong(3)
         while True:
             if check_answer and check_answer():
+                if spec.get('withdrawn') and not spec.get('admission_error'):
+                    # Change this dialog in place. This passive message lasts one
+                    # attention refresh, not a new prompt or a deadline to answer.
+                    cf.CFUserNotificationUpdate.argtypes = [ctypes.c_void_p, ctypes.c_double,
+                                                            ctypes.c_ulong, ctypes.c_void_p]
+                    cf.CFUserNotificationUpdate.restype = ctypes.c_int32
+                    info = keep(cf.CFDictionaryCreateMutable(None, 0, None, None))
+                    for name, text in (
+                            ('AlertHeader', 'Greenroom: keep working'),
+                            ('AlertMessage', f"Job {spec['job_id']} did not start. You can keep using Chrome. "
+                                             "Greenroom will ask again when the slot is available."),
+                            ('DefaultButtonTitle', 'OK')):
+                        cf.CFDictionarySetValue(info, key(name), string(text))
+                    code = cf.CFUserNotificationUpdate(notification, 0, 1, info)
+                    if code:
+                        raise OSError(code, 'Could not update withdrawn performance prompt')
+                    if cf.CFUserNotificationReceiveResponse(notification, 5, ctypes.byref(response)) == 0:
+                        settled = True
+                        return None
                 code = cf.CFUserNotificationCancel(notification)
                 if code:
                     raise OSError(code,'Could not dismiss settled attention notification')
@@ -461,6 +488,11 @@ def run(spec, *, prompt=None):
             from gpu_queue import admission
             from gpu_queue.models import JobRequest
             admission.assert_current(JobRequest.from_json(json.dumps(spec['request'])), spec['validation'])
+        if offer is not None:
+            # Registry probes have run since admission. Preserve the invoked
+            # alias but reject a different executable behind it.
+            from gpu_queue import admission
+            admission.check_program(spec['argv'], offer['launch'])
         report.update(phase='launch')
         atomic_write(path, report)
         # Stay in the worker-owned process group so its Stop/shutdown still owns every child.
