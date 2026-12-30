@@ -27,6 +27,36 @@ vm.createContext(context);
     return json.loads(result.stdout)
 
 
+def test_monitor_exposes_pending_pickup_and_missed_handoff(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from gpu_queue import performance_admission, performance_window
+    from gpu_queue.operator_attention import snapshot
+    from tests.test_performance_parking import answer_args, enabled, submit
+
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'first', performance=True)
+    assert not queue.run_one({})
+    before = queue_snapshot(queue.queue_dir, 'active', read_only=True)
+    attention = snapshot(queue.queue_dir, before, 'http://127.0.0.1:8765/')
+    offer = performance_admission.read_offer(path)
+    decision = performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+    def banner():
+        after = queue_snapshot(queue.queue_dir, 'active', read_only=True)
+        actions = 'attention='+json.dumps(attention)+';readStamp("queue",Date.now()/1000);queueAvailable=true;'
+        actions += 'render('+json.dumps(after)+');'
+        return _render_console(actions)['#operatorAttention']['innerHTML']
+    pending = banner()
+    assert 'Waiting for worker pickup' in pending and job.job_id in pending
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    clock = Mock(wraps=performance_admission.time)
+    clock.time.return_value = decision['decided_at'] + 1675
+    monkeypatch.setattr(performance_admission, 'time', clock)
+    assert queue.run_one({})
+    released = banner()
+    assert 'did not start' in released and 'keep using Chrome' in released
+    assert 'data-performance="start"' not in released
+
+
 @pytest.mark.parametrize('receipted', [False, True])
 def test_page_observes_panic_before_releasing_it(tmp_path, receipted):
     queue = GPUQueue(tmp_path)

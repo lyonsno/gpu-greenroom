@@ -103,9 +103,13 @@ def entry_script(argv, cwd):
         break
     if index >= len(argv):
         raise ValueError('prevalidated interpreter invocation requires a script or inline source')
-    path = Path(argv[index]).expanduser()
+    # argv is passed without a shell, so '~' is a literal directory. Node
+    # resolves its entry argument lexically from process.cwd() before open.
+    path = Path(argv[index])
     if not path.is_absolute():
-        path = Path(cwd) / path
+        path = (Path(os.path.realpath(cwd, strict=True)) if node else Path(cwd)) / path
+    if node:
+        path = Path(os.path.normpath(path))
     if not path.is_file():
         raise ValueError(f'entry script is missing: {path}')
     return [str(path.absolute())]

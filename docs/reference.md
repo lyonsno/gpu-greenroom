@@ -123,7 +123,15 @@ place and can ask again later. Closing Chrome is advice, not a process check.
 **Start measurement** reserves the next available dispatch only if execution
 is free at confirmation. An intervening claim leaves the measurement queued
 without accepting Start. Once accepted, later submissions cannot take that
-slot. The worker rechecks the command and its inputs before execution.
+slot. Until pickup, the console distinguishes an accepted Start from
+execution. The worker must claim the pending request within one fresh
+operator observation (15 seconds). If pickup stalls, the monitor or the
+returning worker withdraws that permission and signals that quiet is no
+longer needed. The job keeps its place. Once a worker can offer it again,
+use the console for a fresh Start; there is no automatic second popup.
+This is not a timeout on work already claimed.
+
+The worker rechecks the command and its inputs before execution.
 A pause that blocks the job or a policy change withdraws an unused Start;
 the worker will need a new confirmation. Confirmation is not evidence of
 GPU quietness.

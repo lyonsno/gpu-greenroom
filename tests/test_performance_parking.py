@@ -1587,6 +1587,141 @@ sys.exit(run(spec))
     assert not queue.run_one({}) and visible_prompts(queue) == [next_job.job_id]
 
 
+@pytest.mark.parametrize('reaper', ['monitor', 'worker', 'final-check'])
+def test_unclaimed_start_releases_quiet_and_keeps_the_job(tmp_path, monkeypatch, reaper):
+    queue = enabled(tmp_path)
+    first, path = submit(queue, tmp_path/'first', performance=True)
+    _, later = submit(queue, tmp_path/'second', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    decision = performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+    active = performance_admission.read_offer(path)
+    clock = Mock(wraps=performance_admission.time)
+    monkeypatch.setattr(performance_admission, 'time', clock)
+    clock.time.return_value = decision['decided_at'] + 1
+    notifications = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notifications)
+    def advance():
+        # Leave the issuer alive and the process identity unchanged.
+        clock.time.return_value = decision['decided_at'] + 1675
+    if reaper == 'final-check':
+        real = admission.assert_pending
+        def validate(*args):
+            result = real(*args)
+            advance()
+            return result
+        monkeypatch.setattr(admission, 'assert_pending', validate)
+    else:
+        advance()
+    if reaper == 'monitor':
+        submitted = threading.Event()
+        notifications.side_effect = lambda *_: submitted.set()
+        monkeypatch.setattr(performance_window, '_native_prompt', Mock(return_value=None))
+        stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+        try:
+            assert submitted.wait(3), 'monitor must release a Start even without another worker poll'
+        finally:
+            stop.set()
+    else:
+        assert queue.run_one({})
+    assert not (tmp_path/'first').exists()
+    assert not any((queue.queue_dir/'running').iterdir())
+    assert path.exists() and not (tmp_path/'second').exists()
+    assert (path/'performance-offers'/(offer['attempt_id']+'.json')).is_file()
+    assert notifications.call_count == 1 and 'not started' in notifications.call_args.args[0]
+    assert not visible_prompts(queue)
+    with pytest.raises(ValueError):
+        performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+    # A replacement cannot use the old Start. The same job can be approved anew.
+    assert not queue.run_one({})
+    fresh = performance_admission.read_offer(path)
+    assert fresh['attempt_id'] != active['attempt_id'] and 'decision' not in fresh
+    assert visible_prompts(queue) == [first.job_id]
+    assert fresh['place_at'] == offer['place_at'] and not performance_admission.read_offer(later)
+    assert notifications.call_count == 1
+    performance_admission.answer(queue, **answer_args(fresh), source='operator-console')
+    assert queue.run_one({}) and (tmp_path/'first').exists()
+    assert not (tmp_path/'second').exists()
+
+
+@pytest.mark.parametrize('interpreter', ['node', 'python'])
+@pytest.mark.parametrize('retarget', [False, True])
+def test_with_bound_interpreter_use_the_script_actually_run(tmp_path, monkeypatch, interpreter, retarget):
+    import shutil
+    queue = enabled(tmp_path)
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    monkeypatch.setenv('HOME', str(tmp_path))
+    if interpreter == 'node':
+        program = shutil.which('node')
+        assert program
+        (tmp_path/'actual'/'sub').mkdir(parents=True)
+        (tmp_path/'alias').symlink_to('actual/sub')
+        declared = 'actual/run.js'
+        spelling = 'alias/../run.js'
+        script = tmp_path/'run.js'
+        body = "require('fs').writeFileSync('ran', 'PAYLOAD')"
+    else:
+        program = sys.executable
+        declared = 'run.py'
+        spelling = '~/run.py'
+        script = tmp_path/spelling
+        script.parent.mkdir()
+        body = "from pathlib import Path; Path('ran').write_text('PAYLOAD')"
+
+    (tmp_path/declared).write_text(body.replace('PAYLOAD', 'declared'))
+    other = tmp_path/('other'+script.suffix)
+    other.write_text(body.replace('PAYLOAD', 'substitute'))
+    script.symlink_to(tmp_path/declared)
+    (tmp_path/'.gpu-greenroom-producer.json').write_text(json.dumps({
+        'schema':'gpu-greenroom.producer-checkpoints.v1', 'entrypoints':[declared]}))
+    request = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                         repo_root=str(tmp_path), command_argv=[program, spelling],
+                         performance_window='Bound interpreter')
+    path = queue.submit(request)
+    assert '_producer_checkpoint' in json.loads((path/'request.json').read_text())['params']
+    other_job, _ = submit(queue, tmp_path/'next', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+    if retarget:
+        (tmp_path/'new').symlink_to(other)
+        (tmp_path/'new').replace(script)
+        # Independent check: the unchanged literal argument now names the substitute.
+        subprocess.run([program, spelling], cwd=tmp_path, check=True)
+        assert (tmp_path/'ran').read_text() == 'substitute'
+        (tmp_path/'ran').rename(tmp_path/'interpreter-witness')
+    assert queue.run_one({})
+    if retarget:
+        assert not (tmp_path/'ran').exists()
+        receipt = json.loads((queue.queue_dir/'failed'/request.job_id/'receipt.json').read_text())
+        assert receipt['failure_phase'] == 'validation-invalidated' and not receipt['execution_started']
+    else:
+        assert (tmp_path/'ran').read_text() == 'declared'
+    assert not queue.run_one({}) and visible_prompts(queue) == [other_job.job_id]
+
+
+def test_cyclic_declared_sibling_cannot_disable_dispatch(tmp_path):
+    queue = enabled(tmp_path)
+    (tmp_path/'run.py').write_text('raise AssertionError')
+    sibling = tmp_path/'second.py'
+    sibling.symlink_to('run.py')
+    (tmp_path/'.gpu-greenroom-producer.json').write_text(json.dumps({
+        'schema':'gpu-greenroom.producer-checkpoints.v1', 'entrypoints':['run.py','second.py']}))
+    req = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                     repo_root=str(tmp_path), command_argv=[sys.executable, 'run.py'],
+                     performance_window='Cyclic alias')
+    queue.submit(req)
+    later, _ = submit(queue, tmp_path/'later', performance=True)
+    assert not queue.run_one({}) and visible_prompts(queue) == [req.job_id]
+    (tmp_path/'new').symlink_to('second.py')
+    (tmp_path/'new').replace(sibling)
+    assert visible_prompts(queue) == []
+    assert queue.run_one({})
+    receipt = json.loads((queue.queue_dir/'failed'/req.job_id/'receipt.json').read_text())
+    assert receipt['failure_phase'] == 'validation-invalidated' and not receipt['execution_started']
+    assert not queue.run_one({}) and visible_prompts(queue) == [later.job_id]
+
+
 def test_maintenance_release_loses_authority_on_panic(tmp_path):
     # Escalation keeps this epoch for the running job and watchers.
     from gpu_queue.queue import PauseStateError

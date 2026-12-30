@@ -35,10 +35,20 @@ def checkpoint_owner(request):
     return owner
 
 
+def _resolve(path):
+    try:
+        return path.resolve(strict=True)
+    except FileNotFoundError:
+        # Other declared producers may not be installed in this checkout.
+        return path.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"producer checkpoint path cannot resolve: {path}: {error}") from error
+
+
 def declared_paths(repo_root, argv, cwd):
     if not repo_root or not argv or not cwd:
         return None
-    root = Path(repo_root).resolve()
+    root = _resolve(Path(repo_root))
     manifest = root / ".gpu-greenroom-producer.json"
     if not manifest.exists():
         return None
@@ -57,11 +67,11 @@ def declared_paths(repo_root, argv, cwd):
         return None
     if len(scripts) != 1:
         return None
-    script = Path(scripts[0]).resolve()
-    declared = [root / p for p in entries]
-    if any(not p.resolve().is_relative_to(root) for p in declared):
+    script = _resolve(Path(scripts[0]))
+    declared = [_resolve(root / p) for p in entries]
+    if any(not p.is_relative_to(root) for p in declared):
         raise ValueError("producer checkpoint entrypoint escapes its source root")
-    if script not in [p.resolve() for p in declared]:
+    if script not in declared:
         return None
     return manifest, script
 

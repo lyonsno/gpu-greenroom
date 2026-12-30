@@ -2520,6 +2520,11 @@ class GPUQueue:
                     jid for _sub, jid in bypassed_normal_pairs
                 ]
 
+                # Validation and class accounting may themselves take the
+                # remaining pickup window. This move consumes permission.
+                if confirmed_offer and performance_admission.pickup_missed(confirmed_offer):
+                    retired.append(performance_admission._retire(job_dir, confirmed_offer))
+                    return True
                 job_dir = self._move_job(job_dir, "running")
                 state = JobState.from_json((job_dir / "status.json").read_text())
                 state.status = JobStatus.RUNNING

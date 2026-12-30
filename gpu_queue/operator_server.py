@@ -101,8 +101,14 @@ function renderAttention(){
   const displaced=fresh&&queueAvailable&&!offered&&host.dataset.offer
     &&last?.jobs.some(j=>j.status==='pending'&&['queued','waiting'].includes(j.performance_offer?.status)
       &&j.performance_offer.attempt_id===host.dataset.offer);
-  host.hidden=fresh&&items.length===0&&!displaced;
-  const markup='<h2>'+(!fresh?'Operator attention unavailable or stale':displaced&&!items.length?'No action needed':'Needs you · '+items.filter(i=>i.status==='waiting').length)+'</h2>'+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
+  const pickup=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='pending'&&j.performance_offer?.status==='start');
+  const missed=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='pending'&&j.performance_offer?.missed_pickup);
+  const handoff=pickup?'<p>'+esc(pickup.job_id)+' · Waiting for worker pickup. Measurement has not started.</p>':
+    missed?'<p>'+esc(missed.job_id)+' did not start. You can keep using Chrome. A new Start is required.</p>':'';
+  host.hidden=fresh&&items.length===0&&!displaced&&!handoff;
+  const title=!fresh?'Operator attention unavailable or stale':pickup?'Start accepted':missed?'Worker missed pickup':
+    displaced&&!items.length?'No action needed':'Needs you · '+items.filter(i=>i.status==='waiting').length;
+  const markup='<h2>'+title+'</h2>'+handoff+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced&&!handoff?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
     const job=last?.jobs.find(j=>j.job_id===item.job_id),p=job?.performance_window;
     const parked=item.decision_protocol==='parked.v1';
     const usable=!disabled&&item.web_action&&(parked
@@ -252,7 +258,7 @@ function performanceWindow(j){
   const p=j.performance_window,labels={waiting:'Waiting for your confirmation',confirmed:p?.phase==='runtime_identity'?'Checking runtime; measurement not started':'Confirmed; command not started',running:'Measuring',complete:'Command finished',cancelled:'Cancelled before command',failed:'Failed',interrupted:'Interrupted',unverified:'Unverified'};
   const deferred=j.status==='deferred'&&j.performance_deferral;
   const offer=j.status==='pending'&&j.performance_offer;
-  const parkedPhase=offer&&({blocked:offer.reason||'Waiting for an eligible worker',waiting:'Waiting for your confirmation · Not holding the GPU',queued:'Queued for confirmation',start:'Confirmed for next slot',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status];
+  const parkedPhase=offer&&({blocked:offer.reason||'Waiting for an eligible worker',waiting:'Waiting for your confirmation · Not holding the GPU',queued:'Queued for confirmation',start:'Waiting for worker pickup',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status];
   const phase=j.status==='cancelled'?'Cancelled':j.performance_window_error?'Unverified: '+j.performance_window_error:parkedPhase|| (deferred?'Reminder after '+new Date(deferred.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed':p?.status==='deferred'?'Awaiting fresh confirmation':p?(labels[j.performance_window_effective_status||p.status]+(j.performance_window_effective_status==='interrupted'?' · '+(j.failure_phase||j.status):'')):'Confirmation required at dispatch');
   return '<div class="meta"><strong>Performance measurement: '+esc(phase)+'</strong><br>'+esc(j.performance_window_reason)+(p?'<br>Operator wait: '+duration(p.operator_wait_seconds)+' · Command wall: '+duration(p.command_wall_seconds):'')+'</div>';
 }

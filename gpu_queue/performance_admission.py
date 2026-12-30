@@ -16,6 +16,9 @@ from .models import JobRequest, JobState, JobStatus
 CAPABILITY = 'performance-admission.v1'
 SCHEMA = 'gpu-greenroom.performance-offer.v1'
 OFFER = 'performance-offer.json'
+# A Start must reach a worker within one fresh operator observation.
+# This governs only pending permission, never the duration of a job.
+DECISION_FRESH_SECONDS = 15
 
 
 def _matches(value, pattern):
@@ -67,13 +70,15 @@ def _binding(root, config):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def _offer(path, digest, prior, worker=None, stamp=None, launch=None):
+def _offer(path, digest, prior, worker=None, stamp=None, launch=None, *, missed=False):
     if prior:
         history = path / 'performance-offers' / (prior['attempt_id'] + '.json')
         dispatch.atomic_write(history, prior)
     value = {'schema': SCHEMA, 'job_id': path.name, 'request_digest': digest,
              'attempt_id': uuid.uuid4().hex, 'offered_at': time.time()}
     value['place_at'] = prior.get('place_at', prior['offered_at']) if prior else value['offered_at']
+    if missed or (prior and prior.get('missed_pickup') and not prior.get('decision')):
+        value['missed_pickup'] = True
     if launch is not None:
         value['launch'] = launch
     if worker is not None:
@@ -128,10 +133,30 @@ def release_fence(root):
         raise
 
 
+def pickup_missed(offer):
+    decision = (offer or {}).get('decision', {})
+    if decision.get('action') != 'start':
+        return False
+    return not 0 <= time.time() - decision['decided_at'] < DECISION_FRESH_SECONDS
+
+
+def release_missed_pickups(queue):
+    """A live monitor can release the operator even if the worker stopped polling."""
+    with queue._withdrawals_after_unlock() as retired, queue._coordination_lock():
+        for path, offer in starts_locked(queue.queue_dir):
+            if pickup_missed(offer):
+                retired.append(_retire(path, offer))
+
+
 def _retire(path, offer):
     fence = release_fence(path.parent.parent)
     try:
-        _archive(path, offer)
+        if path.parent.name == 'pending' and pickup_missed(offer):
+            # Keep the place, not the permission. Only a worker may bind a
+            # fresh launch. Retrying in the console need not raise a new popup.
+            _offer(path, offer['request_digest'], offer, missed=True)
+        else:
+            _archive(path, offer)
         return {'job_id': path.name, 'attempt_id': offer['attempt_id']}, fence
     except BaseException:
         fence.close()
@@ -222,6 +247,8 @@ def _worker_blocker(path, offer):
     if not isinstance(offer.get('launch'), dict):
         return 'Waiting for worker launch validation'
     if (offer.get('decision') or {}).get('action') == 'start':
+        if pickup_missed(offer):
+            return 'Worker did not claim Start within the confirmation window'
         # Preserve the decision through the worker's final content check.
         # A metadata change alone doesn't prove the input changed.
         return None
@@ -342,6 +369,9 @@ def advance_locked(root, config, claimant, min_free, job_types, retired):
     decision = (offer or {}).get('decision', {})
     accepted = decision.get('action') == 'start'
     if accepted:
+        if pickup_missed(offer):
+            retired.append(_retire(path, offer))
+            return [], None
         # Never silently renew permission for a different worker definition,
         # a retired issuer or a superseded quiet window.
         if (decision['admission'] != _binding(root, config) or _worker_blocker(path, offer)
@@ -398,13 +428,16 @@ def offer_projection(root, path, config, *, digest):
         return None
     decision = offer.get('decision') or {}
     state = decision.get('action', 'waiting')
+    missed = state == 'waiting' and offer.get('missed_pickup') is True
     if state in ('waiting', 'start') and (blocker := _worker_blocker(path, offer)):
         return {'attempt_id': offer['attempt_id'], 'offered_at': offer['offered_at'],
-                'status': 'blocked', 'reason': blocker, 'deferred_until': None}
+                'status': 'blocked', 'reason': blocker, 'deferred_until': None,
+                'missed_pickup': missed, 'pickup_due': pickup_missed(offer)}
     if state == 'start' and _binding(root, config) != decision['admission']:
         state = 'reconfirming'
     return {'attempt_id': offer['attempt_id'], 'offered_at': offer['offered_at'],
             'runtime_probe': 'probe_executable' in offer.get('launch', {}),
+            'missed_pickup': missed,
             'status': state, 'deferred_until': decision.get('deferred_until')}
 
 
@@ -465,6 +498,8 @@ def answer(queue, *, job_id, request_digest, attempt_id, request_id, action, sou
                 raise ValueError('Measurement cannot start now; execution owner is not verified')
             probe.close()
             decision['admission'] = _binding(root, config)
+            # Validation time isn't time the worker had to receive this answer.
+            decision['decided_at'] = time.time()
         elif action == 'defer':
             decision.update(defer_seconds=seconds, deferred_until=now + seconds)
         updated = {**offer, 'decision': decision}

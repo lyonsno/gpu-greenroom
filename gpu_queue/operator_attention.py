@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from . import dispatch, lease_controls, performance_admission, performance_window
 
 SCHEMA = 'gpu-greenroom.operator-attention.v1'
-FRESH_SECONDS = 15
+FRESH_SECONDS = performance_admission.DECISION_FRESH_SECONDS
 OWNER_GRACE_SECONDS = 300
 
 
@@ -145,7 +145,9 @@ def snapshot(root, state, monitor_url, *, now=None):
                 attempt = offer['attempt_id']
                 items.append({**base,'id':'performance-offer-'+attempt,'title':'Confirm performance window',
                     'summary':(row.get('performance_window_reason') or '') + (
-                        ' Start runs a runtime check before measurement.' if offer.get('runtime_probe') else ''),
+                        ' Start runs a runtime check before measurement.' if offer.get('runtime_probe') else '')
+                        + f' Worker pickup within {FRESH_SECONDS}s of Start or a new confirmation is required.',
+                    'missed_pickup':offer.get('missed_pickup', False),
                     'route':row.get('requested_route'),
                     'kind':'performance-confirmation','status':'waiting','attempt_id':attempt,
                     'request_digest':row['request_digest'],'decision_protocol':'parked.v1',
@@ -365,7 +367,14 @@ def start(root, monitor_url, *, notices=True):
         parked_dialog = None
         while not stop.is_set():
             try:
-                value = snapshot(root,queue_snapshot(root,'active',read_only=True),monitor_url)
+                state = queue_snapshot(root,'active',read_only=True)
+                if notices and any((row.get('performance_offer') or {}).get('pickup_due')
+                                   for row in state['jobs']):
+                    # Only the local, writing service runs this. Read APIs never
+                    # change a decision and a late worker enforces the same rule.
+                    performance_admission.release_missed_pickups(GPUQueue(root))
+                    state = queue_snapshot(root,'active',read_only=True)
+                value = snapshot(root,state,monitor_url)
                 dispatch.atomic_write(root/'operator-attention.json',validate(value))
                 for item in value['items']:
                     if notices and item['kind']=='runtime-overrun' and item['status']=='waiting' and item['id'] not in popups:
@@ -385,7 +394,7 @@ def start(root, monitor_url, *, notices=True):
                                       if item.get('decision_protocol') == 'parked.v1'),
                                      key=lambda item: (item['offered_at'],item['id']))
                     # An attempted notice never authorizes skipping to another measurement.
-                    if waiting:
+                    if waiting and not waiting[0].get('missed_pickup'):
                         item = waiting[0]
                         marker = root/'operator-attention'/(item['id']+'.notice.json')
                         with (marker.parent/'update.lock').open('a') as lock:
