@@ -1,5 +1,6 @@
 import json
 import socket
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from gpu_queue import performance_admission, performance_window
+from gpu_queue import admission, performance_admission, performance_window
 from gpu_queue.job_controls import eligible_retry
 from gpu_queue.models import JobRequest
 from gpu_queue.operator_attention import snapshot, start
@@ -18,6 +19,7 @@ from gpu_queue.operator_server import make_handler, queue_snapshot
 from gpu_queue.queue import GPUQueue, worker_identity
 from tests.test_job_controls import act
 from tests.test_external_admission import call as external_claim
+from tests.test_smoke_admission import command
 
 
 POLICY = {'schema': 'gpu-greenroom.dispatch-policy.v6', 'mode': 'fifo'}
@@ -145,6 +147,7 @@ def test_busy_worker_retracts_quiet_prompt_and_refuses_stale_start(tmp_path, mon
         opened.set()
         if running.wait(5) and check_answer():
             dismissed.set()
+            return False  # CoreFoundation returns False on programmatic withdrawal.
         return None
 
     monkeypatch.setattr(performance_window, '_native_prompt', prompt)
@@ -387,7 +390,7 @@ def test_quick_order_is_computed_after_removing_unanswered_offers(tmp_path):
     assert queue.run_one({}) and (tmp_path/'normal').exists()
 
 
-def test_new_quick_claim_invalidates_start_answer(tmp_path):
+def test_accepted_start_precedes_later_quick_submission(tmp_path):
     queue = enabled(tmp_path, 'two-class')
     queue.configure_dispatch({**POLICY, 'mode': 'two-class', 'quick_routes': {
         'test/quick': 'fixture'}}, owner='test-operator')
@@ -396,12 +399,108 @@ def test_new_quick_claim_invalidates_start_answer(tmp_path):
     old = performance_admission.read_offer(path)
     performance_admission.answer(queue, **answer_args(old), source='native')
     submit(queue, tmp_path/'quick', route='test/quick')
+    assert queue.run_one({}) and (tmp_path/'parked').exists()
+    assert not (tmp_path/'quick').exists()
+    assert not visible_prompts(queue)
+    receipt = json.loads((queue.queue_dir/'done'/job.job_id/'receipt.json').read_text())
+    assert receipt['performance_window']['attempt_id'] == old['attempt_id']
     assert queue.run_one({}) and (tmp_path/'quick').exists()
     assert not queue.run_one({})
-    fresh = performance_admission.read_offer(path)
-    assert fresh['attempt_id'] != old['attempt_id'] and 'decision' not in fresh
-    assert not (tmp_path/'parked').exists()
-    assert queue.get_job(job.job_id).status.value == 'pending'
+
+
+def test_accepted_start_precedes_later_quick_external_claim(tmp_path):
+    queue = enabled(tmp_path, 'two-class')
+    queue.configure_dispatch({**POLICY, 'mode': 'two-class', 'quick_routes': {
+        'fixture/browser': 'fixture'}}, owner='test-operator')
+    job, path = submit(queue, tmp_path/'parked', performance=True)
+    assert not queue.run_one({})
+    performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)), source='native')
+    ticket = external_claim(queue.queue_dir)
+    assert ticket['status'] == 'waiting' and ticket['ahead'] == [job.job_id]
+    assert queue.run_one({}) and (tmp_path/'parked').exists()
+    held = external_claim(queue.queue_dir)
+    assert held['status'] == 'held'
+    queue.release_lease(held['leaseId'], released_by='fixture', reason='fixture complete')
+
+
+def test_two_workers_keep_unanswered_and_accepted_attempt(tmp_path):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    offered = performance_admission.read_offer(path)
+    def second_worker():
+        subprocess.run([sys.executable, '-c',
+            'import sys; from pathlib import Path; from gpu_queue.queue import GPUQueue; '
+            'GPUQueue(Path(sys.argv[1])).run_one({})', str(queue.queue_dir)], check=True)
+    second_worker()
+    assert performance_admission.read_offer(path)['attempt_id'] == offered['attempt_id']
+    assert not queue.run_one({})
+    assert visible_prompts(queue) == [job.job_id]
+    performance_admission.answer(queue, **answer_args(offered), source='native')
+    second_worker()
+    assert (tmp_path/'measure').exists()
+    receipt = json.loads((queue.queue_dir/'done'/job.job_id/'receipt.json').read_text())
+    assert receipt['performance_window']['attempt_id'] == offered['attempt_id']
+    assert not queue.run_one({}) and not visible_prompts(queue)
+
+
+@pytest.mark.parametrize('stage', ['before_offer', 'before_start', 'after_start'])
+def test_prepared_measurement_loses_input(tmp_path, stage, monkeypatch):
+    notice = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notice)
+    queue = enabled(tmp_path)
+    script = tmp_path/'measure.py'
+    script.write_text("raise AssertionError('must not execute')")
+    manifest = dict(command(tmp_path), argv=[sys.executable, str(script)], performance_window='test')
+    plan = admission.prepare(queue, manifest)
+    pending = admission.submit_prepared(queue, plan)
+    if stage != 'before_offer':
+        assert not queue.run_one({})
+        assert visible_prompts(queue) == [pending.name]
+        args = answer_args(performance_admission.read_offer(pending))
+        if stage == 'after_start':
+            performance_admission.answer(queue, **args, source='native')
+    script.rename(tmp_path/'moved.py')
+    if stage == 'before_start':
+        with pytest.raises(ValueError, match='validated input'):
+            performance_admission.answer(queue, **args, source='native')
+    if pending.exists():
+        queue.run_one({})
+    assert not visible_prompts(queue)
+    failed = queue.queue_dir/'failed'/pending.name
+    receipt = json.loads((failed/'receipt.json').read_text())
+    assert receipt['failure_phase'] == 'validation-invalidated'
+    assert receipt['execution_started'] is False
+    if stage == 'before_offer':
+        assert not (failed/'performance-offer.json').exists()
+    if stage == 'after_start':
+        notice.assert_called_once()
+        assert 'did not start' in notice.call_args.args[1]
+    else:
+        notice.assert_not_called()
+    submit(queue, tmp_path/'ordinary')
+    assert queue.run_one({}) and (tmp_path/'ordinary').exists()
+
+
+def test_accepted_start_keeps_exact_input_despite_metadata_change(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    script = tmp_path/'measure.py'
+    script.write_text("print('measurement')")
+    manifest = dict(command(tmp_path), argv=[sys.executable, str(script)], performance_window='test')
+    pending = admission.submit_prepared(queue, admission.prepare(queue, manifest))
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(pending)
+    with monkeypatch.context() as context:
+        context.setattr(admission, 'file_binding', Mock(side_effect=AssertionError('rehashing during poll')))
+        assert not queue.run_one({})
+        assert visible_prompts(queue) == [pending.name]
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    identical = tmp_path/'identical.py'
+    identical.write_bytes(script.read_bytes())
+    identical.replace(script)
+    assert queue.run_one({})
+    receipt = json.loads((queue.queue_dir/'done'/pending.name/'receipt.json').read_text())
+    assert receipt['performance_window']['attempt_id'] == offer['attempt_id']
 
 
 def test_external_lease_can_pass_an_unanswered_offer(tmp_path):

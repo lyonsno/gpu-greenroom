@@ -10,8 +10,8 @@ import shutil
 import time
 import uuid
 
-from . import dispatch, performance_window
-from .models import JobState, JobStatus
+from . import admission, dispatch, performance_window
+from .models import JobRequest, JobState, JobStatus
 
 CAPABILITY = 'performance-admission.v1'
 SCHEMA = 'gpu-greenroom.performance-offer.v1'
@@ -66,7 +66,7 @@ def _binding(root, config):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def _offer(path, digest, prior, worker=None):
+def _offer(path, digest, prior, worker=None, stamp=None):
     if prior:
         history = path / 'performance-offers' / (prior['attempt_id'] + '.json')
         dispatch.atomic_write(history, prior)
@@ -74,6 +74,8 @@ def _offer(path, digest, prior, worker=None):
              'attempt_id': uuid.uuid4().hex, 'offered_at': time.time()}
     if worker is not None:
         value['worker'] = worker
+    if stamp is not None:
+        value['input_stamp'] = stamp
     dispatch.atomic_write(path / OFFER, value)
     return value
 
@@ -119,19 +121,26 @@ def _worker_blocker(path, offer):
         return 'Worker disk headroom requirement unavailable'
     if minimum > 0 and shutil.disk_usage(path).free < minimum:
         return 'Waiting for worker disk headroom'
+    if (offer.get('decision') or {}).get('action') == 'start':
+        # Preserve the decision through the worker's final content check.
+        # A metadata change alone doesn't prove the input changed.
+        return None
+    try:
+        if admission.input_stamp(path) != offer.get('input_stamp'):
+            return 'Waiting for worker input validation'
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'Waiting for worker input validation'
     return None
 
 
-def _worker_offer(request, claimant, min_free, job_types):
-    from .models import JobRequest
+def _worker_offer(job, claimant, min_free, job_types):
     from .queue import GPUQueue, required_worker_capabilities
-    job = JobRequest.from_json(json.dumps(request))
     missing = required_worker_capabilities(job).difference(claimant['capabilities'])
     pid = os.getpid()
     worker = {'pid': pid, 'start': GPUQueue._process_start_identity(pid), 'min_free_bytes': min_free}
     if missing:
         worker['blocked'] = 'Worker lacks ' + ', '.join(sorted(missing))
-    elif job.command_argv is None and job.job_type not in job_types:
+    elif job.command_argv is None and job_types.get(job.job_type) is None:
         worker['blocked'] = 'Worker lacks job type ' + job.job_type
     return worker
 
@@ -141,38 +150,55 @@ def plan(root, config, *, prepare=None):
     paths = dispatch.pending_order(root, config)
     if config['schema'] != dispatch.PERFORMANCE_SCHEMA:
         return [(path, None) for path in paths], None
-    choices = {}
+    choices = set()
     measurements = {}
     for path in paths:
         request, digest = dispatch.read_request(path / 'request.json')
         if not request.get('performance_window'):
-            choices[path] = None
+            choices.add(path)
             continue
         offer = read_offer(path, digest=digest)
         # A reminder keeps its place even if a later measurement qualifies for Quick.
         measurements[path] = (request, digest, offer)
     actionable = None
+    confirmed = []
     if measurements:
         from .job_controls import order
         fifo = sorted(measurements, key=lambda p: (measurements[p][0]['submitted_at'], p))
         path = order(root, fifo, config)[0]
         request, digest, offer = measurements[path]
         decision = offer.get('decision', {}) if offer else {}
-        worker = _worker_offer(request, *prepare) if prepare else None
-        changed = prepare and (not offer or offer.get('worker') != worker)
+        job = JobRequest.from_json(json.dumps(request))
+        worker = _worker_offer(job, *prepare) if prepare else None
+        issuer = (offer or {}).get('worker')
+        usable = offer is not None and not _worker_blocker(path, offer)
+        # A poll by another worker does not revoke a live offer. The issuer
+        # itself can report changed capabilities or headroom requirements.
+        if usable and worker and worker['pid'] == issuer['pid'] and worker != issuer:
+            usable = False
         if (decision.get('action') == 'start' and decision['admission'] == _binding(root, config)
-                and not changed and not _worker_blocker(path, offer)):
-            choices[path] = offer
+                and usable):
+            if worker and worker.get('blocked'):
+                return [], None
+            # Start won a free slot under the coordination lock. A new
+            # submission is not an intervening claim, even if it is Quick.
+            confirmed.append((path, offer))
         elif not decision or decision.get('action') == 'start' or (
                 decision.get('action') == 'defer' and decision['deferred_until'] <= time.time()):
             # Test the exact proposed slot without letting the offer affect ordinary fairness.
-            proposed = dispatch.pending_order(root, config, eligible=set(choices) | {path})
+            proposed = dispatch.pending_order(root, config, eligible=choices | {path})
             if proposed and proposed[0] == path:
-                if prepare and (changed or decision):
-                    offer = _offer(path, digest, offer, worker)
+                if worker and (not usable or decision):
+                    if worker.get('blocked'):
+                        if worker != issuer or decision:
+                            offer = _offer(path, digest, offer, worker)
+                    else:
+                        admission.assert_pending(path, job)
+                        offer = _offer(path, digest, offer, worker, admission.input_stamp(path))
                 if offer and not _worker_blocker(path, offer):
                     actionable = path
-    return [(p, choices[p]) for p in dispatch.pending_order(root, config, eligible=choices)], actionable
+    ordinary = dispatch.pending_order(root, config, eligible=choices)
+    return confirmed + [(p, None) for p in ordinary], actionable
 
 
 def ordered(root, config, *, prepare=None):
@@ -249,6 +275,7 @@ def answer(queue, *, job_id, request_digest, attempt_id, request_id, action, sou
                 raise ValueError('GPU busy with another job. The measurement is still queued.')
             if queue.is_paused() or queue._external_execution_blocked_locked():
                 raise ValueError('Measurement is not next: queue paused or external holder')
+            admission.assert_pending(pending, JobRequest.from_json((pending / 'request.json').read_text()))
             if blocker := _worker_blocker(pending, offer):
                 raise ValueError('Measurement not next: ' + blocker)
             _, actionable = plan(root, config)

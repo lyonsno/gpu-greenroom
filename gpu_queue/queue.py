@@ -2221,6 +2221,23 @@ class GPUQueue:
                 manifest[relative] = cls._file_artifact(path, recorded_path=relative)
         return [manifest[path] for path in sorted(manifest)]
 
+    def _fail_invalid_input_locked(self, error, worker):
+        job_dir, request = error.path, error.request
+        state = JobState.from_json((job_dir / 'status.json').read_text())
+        state.status = JobStatus.FAILED
+        state.finished_at = time.time()
+        state.exit_code = -1
+        state.failure_phase = 'validation-invalidated'
+        state.error_message = str(error)
+        dispatch.atomic_write(job_dir / 'status.json', json.loads(state.to_json()))
+        receipt = {
+            'job_id': request.job_id, 'status': 'failed', 'exit_code': -1,
+            'failure_phase': state.failure_phase, 'error_message': str(error),
+            'execution_started': False, 'worker': worker,
+            'requested_route': request.route_identity, 'finished_at': state.finished_at}
+        dispatch.atomic_write(job_dir / 'receipt.json', receipt)
+        return self._move_job(job_dir, 'failed'), request, receipt
+
     def run_one(self, job_types: dict, *, claimant: dict | None = None) -> bool:
         """Pick and run the next pending job under flock.
 
@@ -2294,6 +2311,9 @@ class GPUQueue:
                         eligible_paths = {path for path, _ in choices}
                     else:
                         job_dir = self._next_pending(dispatch_policy)
+                except admission.InvalidPendingInput as error:
+                    self._fail_invalid_input_locked(error, effective_claimant)
+                    return True
                 except (ValueError,KeyError,TypeError,OSError) as error:
                     dispatch.atomic_write(self.queue_dir/'dispatch-error.json',
                         {'schema':'gpu-greenroom.dispatch-error.v1','phase':'dispatch-policy','error':str(error),
@@ -2352,25 +2372,13 @@ class GPUQueue:
                 ):
                     return False
 
-                if admission.CAPABILITY in request.required_worker_capabilities or (job_dir / 'validation.json').exists():
-                    try:
-                        validation = json.loads((job_dir / 'validation.json').read_text())
-                        admission.assert_current(request, validation)
-                    except (OSError, ValueError, TypeError, KeyError) as error:
-                        state = JobState.from_json((job_dir / 'status.json').read_text())
-                        state.status = JobStatus.FAILED
-                        state.finished_at = time.time()
-                        state.exit_code = -1
-                        state.failure_phase = 'validation-invalidated'
-                        state.error_message = str(error)
-                        dispatch.atomic_write(job_dir / 'status.json', json.loads(state.to_json()))
-                        dispatch.atomic_write(job_dir / 'receipt.json', {
-                            'job_id': request.job_id, 'status': 'failed', 'exit_code': -1,
-                            'failure_phase': state.failure_phase, 'error_message': str(error),
-                            'execution_started': False, 'worker': effective_claimant,
-                            'requested_route': request.route_identity, 'finished_at': state.finished_at})
-                        self._move_job(job_dir, 'failed')
-                        return True
+                try:
+                    admission.assert_pending(job_dir, request)
+                except admission.InvalidPendingInput as error:
+                    failure = self._fail_invalid_input_locked(error, effective_claimant)
+                    if confirmed_offer is not None:
+                        performance_notice = failure
+                    return True
 
                 # Pause creation shares this short-lived transition lock, so
                 # returning from pause means no later pending-to-running move

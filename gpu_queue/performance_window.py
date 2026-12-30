@@ -340,6 +340,9 @@ def notify_completion(job_dir, request, receipt):
         level = 1 if outcome == 'finished' else 2
         detail = ("This job's processes have stopped. Its performance window has ended. "
                   'Other measurements may request their own window; this does not certify GPU quietness.')
+        if phase == 'validation-invalidated' and receipt.get('execution_started') is False:
+            detail = ('The measurement did not start because its inputs failed validation. '
+                      'You no longer need to keep the machine quiet for this job.')
     path = Path(job_dir) / ('performance-completion-notice.json' if confirmed else 'performance-ownership-warning.json')
     report = {'schema': 'gpu-greenroom.performance-notification.v1', 'job_id': request.job_id,
               'owner': request.agent_id, 'route': request.route_identity or request.job_type,

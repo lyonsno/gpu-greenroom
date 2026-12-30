@@ -318,6 +318,35 @@ def assert_current(request, report):
             raise ValueError(f"validated input changed: {previous['path']}")
 
 
+class InvalidPendingInput(ValueError):
+    def __init__(self, path, request, error):
+        super().__init__(str(error))
+        self.path = path
+        self.request = request
+
+
+def input_stamp(path):
+    """Cheap invalidation hint only. Never authorizes a launch."""
+    report = path / 'validation.json'
+    if not report.exists():
+        return None
+    bindings = json.loads(report.read_text())['bindings']
+    stamps = []
+    for item in [report, *(Path(entry['path']) for entry in bindings)]:
+        s = item.stat()
+        stamps.append((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    return digest(stamps)
+
+
+def assert_pending(path, request):
+    report = path / 'validation.json'
+    if CAPABILITY in request.required_worker_capabilities or report.exists():
+        try:
+            assert_current(request, json.loads(report.read_text()))
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise InvalidPendingInput(path, request, error) from error
+
+
 def submit_prepared(queue, plan):
     if not isinstance(plan, dict) or plan.get('schema') != PLAN_SCHEMA:
         raise ValueError('invalid prepared-command plan')
