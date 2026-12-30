@@ -27,6 +27,40 @@ vm.createContext(context);
     return json.loads(result.stdout)
 
 
+@pytest.mark.parametrize('phase', ['preparing', 'runtime_identity', 'execution', 'other-view'])
+def test_missed_pickup_does_not_release_another_measurement(tmp_path, monkeypatch, phase):
+    from unittest.mock import Mock
+    from gpu_queue import performance_admission, performance_window
+    from gpu_queue.operator_attention import snapshot
+    from tests.test_performance_parking import answer_args, enabled, submit
+
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'first', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    started = performance_admission.answer(queue, **answer_args(offer), source='native')
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    clock = Mock(wraps=performance_admission.time)
+    clock.time.return_value = started['decided_at'] + 16
+    monkeypatch.setattr(performance_admission, 'time', clock)
+    performance_admission.release_missed_pickups(queue)
+    state = queue_snapshot(queue, 'active')
+    attention = snapshot(queue.queue_dir, state, 'http://127.0.0.1:8765/')
+    state['running_job_ids'] = ['other']
+    if phase != 'other-view':
+        state['jobs'].append(dict(state['jobs'][0], job_id='other', status='running',
+            containment_status='running', performance_offer=None, performance_startup_at=started['decided_at'],
+            performance_window=None if phase == 'preparing' else {
+                'phase':phase, 'status':'running' if phase == 'execution' else 'confirmed'}))
+    actions = 'attention='+json.dumps(attention)+';readStamp("queue",Date.now()/1000);queueAvailable=true;'
+    actions += 'render('+json.dumps(state)+');'
+    banner = _render_console(actions)['#operatorAttention']['innerHTML']
+    assert 'keep using Chrome' not in banner
+    assert 'data-performance="start"' not in banner
+    if phase != 'other-view':
+        assert 'other' in banner
+
+
 def test_monitor_exposes_pending_pickup_and_missed_handoff(tmp_path, monkeypatch):
     from unittest.mock import Mock
     from gpu_queue import performance_admission, performance_window

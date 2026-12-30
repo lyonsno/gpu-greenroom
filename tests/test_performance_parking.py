@@ -1587,7 +1587,95 @@ sys.exit(run(spec))
     assert not queue.run_one({}) and visible_prompts(queue) == [next_job.job_id]
 
 
-@pytest.mark.parametrize('reaper', ['monitor', 'worker', 'final-check'])
+def test_accepted_start_tracks_preparation_before_runner_receipt(tmp_path, monkeypatch):
+    from gpu_queue import runtime_history
+    from gpu_queue.operator_attention import OWNER_GRACE_SECONDS
+    from tests.test_cancellation import wait_until
+
+    queue = enabled(tmp_path)
+    marker = tmp_path/'ran'
+    request, path = submit(queue, marker, performance=True)
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    accepted = performance_admission.answer(queue, **answer_args(offer), source='native')
+    preparing, release = threading.Event(), threading.Event()
+    generation = runtime_history.generation
+
+    def hold(root):
+        preparing.set()
+        release.wait()
+        return generation(root)
+
+    monkeypatch.setattr(runtime_history, 'generation', hold)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(queue.run_one, {})
+        try:
+            wait_until(preparing.is_set)
+            current = queue.queue_dir/'running'/request.job_id
+            assert not (current/'performance-window.json').exists()
+            def attention(elapsed):
+                state = queue_snapshot(queue, 'active')
+                return snapshot(queue.queue_dir, state, 'http://127.0.0.1:8765/',
+                                now=accepted['decided_at'] + elapsed)
+
+            initial = attention(1)
+            assert not initial['errors'] and not initial['items']
+            assert not attention(121)['items']
+            event, = (queue.queue_dir/'job-feedback').glob('*.json')
+            assert 'startup' in json.loads(event.read_text())['text']
+            warning, = attention(122 + OWNER_GRACE_SECONDS)['items']
+            assert warning['title'] == 'Check measurement startup'
+            assert not marker.exists()
+            assert not (current/'cancel-request.json').exists()
+        finally:
+            release.set()
+        assert worker.result()
+    assert marker.exists()
+    assert not attention(123 + OWNER_GRACE_SECONDS)['items']
+
+
+@pytest.mark.parametrize('stage', ['submit', 'pending', 'offered', 'fresh'])
+def test_prepared_entry_must_still_cover_actual_program(tmp_path, monkeypatch, stage):
+    import shutil
+    queue = enabled(tmp_path)
+    (tmp_path/'actual'/'sub').mkdir(parents=True)
+    (tmp_path/'alias').symlink_to('actual/sub')
+    original = "require('fs').writeFileSync('ran','selected')"
+    (tmp_path/'actual'/'run.js').write_text(original)
+    (tmp_path/'run.js').write_text(original)
+    argv = [shutil.which('node'), 'alias/../run.js']
+    manifest = dict(command(tmp_path), cwd=str(tmp_path), argv=argv, performance_window='test')
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    with monkeypatch.context() as legacy:
+        if stage != 'fresh':
+            # b00aa0f recorded the unnormalized path. Use the normal validator
+            # and plan digests, including for an already submitted plan.
+            legacy.setattr(admission, 'entry_script', lambda args, cwd: [str(tmp_path/args[1])])
+        plan = admission.prepare(queue, manifest)
+        if stage in {'pending', 'offered'}:
+            path = admission.submit_prepared(queue, plan)
+        if stage == 'offered':
+            assert not queue.run_one({}) and visible_prompts(queue) == [path.name]
+    if stage == 'offered':
+        assert not visible_prompts(queue)
+    if stage == 'submit':
+        with pytest.raises(ValueError, match='prepare again'):
+            admission.submit_prepared(queue, plan)
+        return
+    if stage == 'fresh':
+        path = admission.submit_prepared(queue, plan)
+        assert not queue.run_one({})
+        performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)), source='native')
+    (tmp_path/'run.js').write_text(original.replace('selected', 'other'))
+    assert queue.run_one({})
+    assert not (tmp_path/'ran').exists()
+    receipt = json.loads((queue.queue_dir/'failed'/path.name/'receipt.json').read_text())
+    assert receipt['failure_phase'] == 'validation-invalidated' and not receipt['execution_started']
+    assert not visible_prompts(queue)
+
+
+@pytest.mark.parametrize('reaper', ['monitor', 'worker', 'during-check', 'final-check'])
 def test_unclaimed_start_releases_quiet_and_keeps_the_job(tmp_path, monkeypatch, reaper):
     queue = enabled(tmp_path)
     first, path = submit(queue, tmp_path/'first', performance=True)
@@ -1604,7 +1692,14 @@ def test_unclaimed_start_releases_quiet_and_keeps_the_job(tmp_path, monkeypatch,
     def advance():
         # Leave the issuer alive and the process identity unchanged.
         clock.time.return_value = decision['decided_at'] + 1675
-    if reaper == 'final-check':
+    if reaper == 'during-check':
+        clock.time.return_value = decision['decided_at'] + 14.999
+        original = performance_admission._worker_blocker
+        def cross_deadline(*args):
+            clock.time.return_value = decision['decided_at'] + 15.001
+            return original(*args)
+        monkeypatch.setattr(performance_admission, '_worker_blocker', cross_deadline)
+    elif reaper == 'final-check':
         real = admission.assert_pending
         def validate(*args):
             result = real(*args)
@@ -1638,6 +1733,8 @@ def test_unclaimed_start_releases_quiet_and_keeps_the_job(tmp_path, monkeypatch,
     assert fresh['attempt_id'] != active['attempt_id'] and 'decision' not in fresh
     assert visible_prompts(queue) == [first.job_id]
     assert fresh['place_at'] == offer['place_at'] and not performance_admission.read_offer(later)
+    retry, = snapshot(queue.queue_dir, queue_snapshot(queue), 'http://127.0.0.1:8765/')['items']
+    assert retry['missed_pickup'] and retry['web_action']
     assert notifications.call_count == 1
     performance_admission.answer(queue, **answer_args(fresh), source='operator-console')
     assert queue.run_one({}) and (tmp_path/'first').exists()
@@ -1700,7 +1797,8 @@ def test_with_bound_interpreter_use_the_script_actually_run(tmp_path, monkeypatc
     assert not queue.run_one({}) and visible_prompts(queue) == [other_job.job_id]
 
 
-def test_cyclic_declared_sibling_cannot_disable_dispatch(tmp_path):
+@pytest.mark.parametrize('target', ['second.py', 'missing/../loop'])
+def test_cyclic_declared_sibling_cannot_disable_dispatch(tmp_path, target):
     queue = enabled(tmp_path)
     (tmp_path/'run.py').write_text('raise AssertionError')
     sibling = tmp_path/'second.py'
@@ -1713,7 +1811,8 @@ def test_cyclic_declared_sibling_cannot_disable_dispatch(tmp_path):
     queue.submit(req)
     later, _ = submit(queue, tmp_path/'later', performance=True)
     assert not queue.run_one({}) and visible_prompts(queue) == [req.job_id]
-    (tmp_path/'new').symlink_to('second.py')
+    (tmp_path/'loop').symlink_to('loop')
+    (tmp_path/'new').symlink_to(target)
     (tmp_path/'new').replace(sibling)
     assert visible_prompts(queue) == []
     assert queue.run_one({})

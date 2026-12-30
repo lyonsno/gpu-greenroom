@@ -93,7 +93,7 @@ function renderAttention(){
   const items=(attention?.items||[]).filter(item=>{
     if(item.decision_protocol!=='parked.v1')return true;
     const job=last?.jobs.find(j=>j.job_id===item.job_id);
-    return fresh&&queueAvailable&&job?.status==='pending'&&job.performance_offer?.status==='waiting'
+    return fresh&&queueAvailable&&!last?.running_job_ids?.length&&job?.status==='pending'&&job.performance_offer?.status==='waiting'
       &&job.performance_offer.attempt_id===item.attempt_id&&job.request_digest===item.request_digest;
   });
   const offered=items.find(i=>i.decision_protocol==='parked.v1'&&i.web_action);
@@ -103,12 +103,18 @@ function renderAttention(){
       &&j.performance_offer.attempt_id===host.dataset.offer);
   const pickup=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='pending'&&j.performance_offer?.status==='start');
   const missed=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='pending'&&j.performance_offer?.missed_pickup);
-  const handoff=pickup?'<p>'+esc(pickup.job_id)+' · Waiting for worker pickup. Measurement has not started.</p>':
-    missed?'<p>'+esc(missed.job_id)+' did not start. You can keep using Chrome. A new Start is required.</p>':'';
+  // An expired confirmation describes only its own job. A filtered view
+  // can omit the current execution owner; it cannot grant a general release.
+  const active=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='running'&&j.performance_window_reason);
+  const running=last?.running_job_ids||[];
+  const mayRelease=!active&&!pickup&&running.every(id=>last?.jobs.some(j=>j.job_id===id&&j.status==='running'&&j.consistent&&!j.record_error&&!j.performance_window_reason));
+  const handoff=active?'<p>'+esc(active.job_id)+' · '+(active.performance_window?.status==='running'?'Measuring':'Measurement window in use. Check job status.')+'</p>':
+    pickup?'<p>'+esc(pickup.job_id)+' · Waiting for worker pickup. Measurement has not started.</p>':
+    missed?'<p>'+esc(missed.job_id)+' did not start. '+(mayRelease?'You can keep using Chrome. ':'')+'A new Start is required.</p>':'';
   host.hidden=fresh&&items.length===0&&!displaced&&!handoff;
-  const title=!fresh?'Operator attention unavailable or stale':pickup?'Start accepted':missed?'Worker missed pickup':
+  const title=!fresh?'Operator attention unavailable or stale':active?'Performance window':pickup?'Start accepted':missed?'Worker missed pickup':
     displaced&&!items.length?'No action needed':'Needs you · '+items.filter(i=>i.status==='waiting').length;
-  const markup='<h2>'+title+'</h2>'+handoff+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced&&!handoff?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
+  const markup='<h2>'+title+'</h2>'+handoff+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced&&!handoff&&mayRelease?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
     const job=last?.jobs.find(j=>j.job_id===item.job_id),p=job?.performance_window;
     const parked=item.decision_protocol==='parked.v1';
     const usable=!disabled&&item.web_action&&(parked
@@ -258,8 +264,8 @@ function performanceWindow(j){
   const p=j.performance_window,labels={waiting:'Waiting for your confirmation',confirmed:p?.phase==='runtime_identity'?'Checking runtime; measurement not started':'Confirmed; command not started',running:'Measuring',complete:'Command finished',cancelled:'Cancelled before command',failed:'Failed',interrupted:'Interrupted',unverified:'Unverified'};
   const deferred=j.status==='deferred'&&j.performance_deferral;
   const offer=j.status==='pending'&&j.performance_offer;
-  const parkedPhase=offer&&({blocked:offer.reason||'Waiting for an eligible worker',waiting:'Waiting for your confirmation · Not holding the GPU',queued:'Queued for confirmation',start:'Waiting for worker pickup',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status];
-  const phase=j.status==='cancelled'?'Cancelled':j.performance_window_error?'Unverified: '+j.performance_window_error:parkedPhase|| (deferred?'Reminder after '+new Date(deferred.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed':p?.status==='deferred'?'Awaiting fresh confirmation':p?(labels[j.performance_window_effective_status||p.status]+(j.performance_window_effective_status==='interrupted'?' · '+(j.failure_phase||j.status):'')):'Confirmation required at dispatch');
+  const parkedPhase=offer&&(offer.missed_pickup?'Worker missed pickup · New Start required':({blocked:offer.reason||'Waiting for an eligible worker',waiting:'Waiting for your confirmation · Not holding the GPU',queued:'Queued for confirmation',start:'Waiting for worker pickup',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status]);
+  const phase=j.status==='cancelled'?'Cancelled':j.performance_window_error?'Unverified: '+j.performance_window_error:parkedPhase|| (j.performance_start_accepted_at!=null&&(!p||p.status==='waiting')?'Start accepted · Awaiting measurement startup':deferred?'Reminder after '+new Date(deferred.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed':p?.status==='deferred'?'Awaiting fresh confirmation':p?(labels[j.performance_window_effective_status||p.status]+(j.performance_window_effective_status==='interrupted'?' · '+(j.failure_phase||j.status):'')):'Confirmation required at dispatch');
   return '<div class="meta"><strong>Performance measurement: '+esc(phase)+'</strong><br>'+esc(j.performance_window_reason)+(p?'<br>Operator wait: '+duration(p.operator_wait_seconds)+' · Command wall: '+duration(p.command_wall_seconds):'')+'</div>';
 }
 function renderLease(s){
@@ -591,11 +597,18 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
                         row['runtime_hint_error'] = str(error)
                 row['performance_window_reason'] = request.get('performance_window')
                 if request.get('performance_window') is not None:
+                    claimed = None
                     if config and config['schema'] == dispatch.PERFORMANCE_SCHEMA and consistent:
                         try:
                             if declared_status in {'pending', 'cancelled'}:
                                 row['performance_offer'] = performance_admission.offer_projection(
                                     queue_dir, job_dir, config, digest=digest)
+                            elif declared_status == 'running':
+                                # A parked Start covers worker preflight, before a
+                                # runner exists to write its measurement receipt.
+                                claimed = performance_admission.read_offer(job_dir, digest=digest)
+                                if claimed and claimed.get('decision', {}).get('action') != 'start':
+                                    raise ValueError('Running measurement has no accepted Start')
                         except (OSError, ValueError, KeyError, TypeError) as error:
                             row['performance_window_error'] = str(error)
                     try:
@@ -607,18 +620,24 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
                             row['performance_deferral'] = {
                                 key: record['performance_window'][key]
                                 for key in ('deferred_until', 'defer_seconds', 'attempt_id')}
-                        reported = row['performance_window']['status']
+                        report = row['performance_window']
+                        reported = report['status']
+                        if claimed and (report.get('attempt_id') != claimed['attempt_id']
+                                        or report.get('decision_protocol') != 'parked.v1'):
+                            raise ValueError('Measurement receipt conflicts with accepted Start')
                         row['performance_window_effective_status'] = (
                             'unverified' if not consistent else
                             'interrupted' if declared_status in {'done', 'failed', 'cancelled'}
                             and reported in {'waiting', 'confirmed', 'running'} else reported)
                     except FileNotFoundError:
-                        if declared_status != 'pending' and not (
+                        if not claimed and declared_status != 'pending' and not (
                             declared_status == 'cancelled' and (row.get('performance_offer') or {}).get('status') == 'cancel'
                         ):
                             row['performance_window_error'] = 'Confirmation receipt missing'
                     except (OSError, ValueError, KeyError, TypeError) as error:
                         row['performance_window_error'] = str(error)
+                    if claimed and not row.get('performance_window_error'):
+                        row['performance_start_accepted_at'] = claimed['decision']['decided_at']
                 if hint_receipt is not None:
                     try:
                         embedded = hint_receipt.get('performance_window')

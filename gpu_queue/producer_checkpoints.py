@@ -1,6 +1,7 @@
 """Bind a producer's exact entrypoint declaration during ordinary admission."""
 
 import json
+import os
 from pathlib import Path
 import re
 
@@ -37,10 +38,14 @@ def checkpoint_owner(request):
 
 def _resolve(path):
     try:
-        return path.resolve(strict=True)
-    except FileNotFoundError:
-        # Other declared producers may not be installed in this checkout.
-        return path.resolve()
+        # Allow absent siblings but not link cycles, including those
+        # encountered after a missing path component.
+        if hasattr(os.path, 'ALLOW_MISSING'):
+            return Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+        try:
+            return path.resolve(strict=True)
+        except FileNotFoundError:
+            return path.resolve()
     except (OSError, RuntimeError) as error:
         raise ValueError(f"producer checkpoint path cannot resolve: {path}: {error}") from error
 

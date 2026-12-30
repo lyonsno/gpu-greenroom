@@ -251,6 +251,26 @@ def prepare(queue, manifest):
             'job_request': json.loads(request.to_json()), 'validation': report}
 
 
+def _binding_paths(argv, cwd, preflight):
+    paths = [argv[0]]
+    paths += entry_script(argv, cwd)
+    if preflight:
+        paths += [preflight['argv'][0], *preflight['inputs']]
+        paths += entry_script(preflight['argv'], cwd)
+    return dict.fromkeys(str(Path(p).absolute()) for p in paths).keys()
+
+
+def _require_coverage(argv, cwd, report):
+    # Plans survive upgrades. Recompute which paths the current interpreters
+    # consume, even when every file in the old report is unchanged.
+    try:
+        required = _binding_paths(argv, cwd, report.get('preflight_spec'))
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        raise ValueError(f'validated input unavailable: {error}; prepare again') from error
+    if required - {item['path'] for item in report['bindings']}:
+        raise ValueError('validation does not cover current command entry paths; prepare again')
+
+
 def validate(queue, request, preflight):
     directory = Path(tempfile.mkdtemp(prefix=request.job_id + '-', dir=_report_root(queue)))
     report = {'schema': SCHEMA, 'valid': False, 'phase': 'input-binding', 'validated_at': time.time(),
@@ -258,12 +278,8 @@ def validate(queue, request, preflight):
               'gpu_execution_authority': False, 'bindings': [], 'report_path': str(directory / 'validation.json')}
     report['preflight_spec'] = deepcopy(preflight)
     try:
-        paths = [request.command_argv[0]]
-        paths += entry_script(request.command_argv, request.command_cwd)
-        if preflight:
-            paths += [preflight['argv'][0], *preflight['inputs']]
-            paths += entry_script(preflight['argv'], request.command_cwd)
-        report['bindings'] = [file_binding(path) for path in dict.fromkeys(paths)]
+        paths = _binding_paths(request.command_argv, request.command_cwd, preflight)
+        report['bindings'] = [file_binding(path) for path in paths]
         if preflight:
             report['phase'] = 'application-preflight'
             result_path = directory / 'result.json'
@@ -321,6 +337,7 @@ def assert_current(request, report):
             raise ValueError('validated input changed or disappeared') from error
         if current != previous:
             raise ValueError(f"validated input changed: {previous['path']}")
+    _require_coverage(request.command_argv, request.command_cwd, report)
 
 
 @dataclass
@@ -481,7 +498,9 @@ def _prepared_stamp(path):
         raise ValueError(f'validated input directory is unavailable: {cwd}')
     if not program.is_file() or not os.access(program, os.X_OK):
         raise ValueError(f'validated input is not executable: {program}')
-    bindings = json.loads(report.read_text())['bindings']
+    validation = json.loads(report.read_text())
+    bindings = validation['bindings']
+    _require_coverage(request['command_argv'], cwd, validation)
     # Output writes in the same directory do not invalidate the command.
     directory = cwd.stat()
     stamps = [(directory.st_dev, directory.st_ino, directory.st_mode)]

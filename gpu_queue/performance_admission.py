@@ -377,8 +377,9 @@ def advance_locked(root, config, claimant, min_free, job_types, retired):
         if (decision['admission'] != _binding(root, config) or _worker_blocker(path, offer)
                 or (issuer['pid'] == worker['pid'] and worker != issuer)):
             retired.append(_retire(path, offer))
-            ordinary = []
-            offer = None
+            # Retirement may have recorded an expiry while checking the
+            # issuer. Never replace that decision in the same poll.
+            return [], None
         elif worker.get('blocked'):
             return [], None
         else:

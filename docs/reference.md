@@ -127,19 +127,24 @@ slot. Until pickup, the console distinguishes an accepted Start from
 execution. The worker must claim the pending request within one fresh
 operator observation (15 seconds). If pickup stalls, the monitor or the
 returning worker withdraws that permission and signals that quiet is no
-longer needed. The job keeps its place. Once a worker can offer it again,
+longer needed for that job. The monitor gives precedence to any active
+measurement over a previous missed pickup. The job keeps its place.
+Once a worker can offer it again,
 use the console for a fresh Start; there is no automatic second popup.
 This is not a timeout on work already claimed.
 
-The worker rechecks the command and its inputs before execution.
+The worker rechecks the command and its inputs before execution. Prepare a
+saved plan again if its validated paths no longer cover the actual script.
 A pause that blocks the job or a policy change withdraws an unused Start;
 the worker will need a new confirmation. Confirmation is not evidence of
 GPU quietness.
 
 A registered runtime identity check is the first controlled command after
 Start, not a background check while you decide. The monitor distinguishes
-that check from measurement. If startup is still waiting after two minutes,
-Greenroom records an advisory for the owner, even without a runtime hint.
+that check from measurement. The startup clock runs from the accepted Start
+through worker preflight and any runtime check. After two minutes without
+measurement, Greenroom records an advisory for the owner, even without a
+runtime hint.
 The normal escalation to the operator applies. Cancel covers both steps;
 an accepted cancellation prevents a subsequent measurement launch.
 A configured timeout applies

@@ -126,7 +126,8 @@ def snapshot(root, state, monitor_url, *, now=None):
             if (row.get('containment_status') or row.get('status'))=='running' and not row.get('request_digest'):
                 diagnostics.append('required running request identity missing or unreadable')
             if (row.get('status')=='running' and row.get('performance_window_reason')
-                    and not row.get('performance_window') and not row.get('performance_window_error')):
+                    and not row.get('performance_window') and not row.get('performance_window_error')
+                    and not number(row.get('performance_start_accepted_at'))):
                 diagnostics.append('required performance receipt missing')
             if diagnostics:
                 errors.extend(f'{row["job_id"]}: {message}' for message in diagnostics)
@@ -162,12 +163,18 @@ def snapshot(root, state, monitor_url, *, now=None):
                               'status':'waiting','attempt_id':perf.get('attempt_id'),
                               'web_action':perf.get('decision_protocol') == 'shared.v1'})
                 continue
-            startup = (perf and perf.get('status') == 'confirmed'
-                       and perf.get('phase') == 'runtime_identity' and perf.get('workload_started') is False)
+            accepted = row.get('performance_start_accepted_at')
+            preparing = number(accepted) and (not perf or (
+                perf.get('status') in {'waiting', 'confirmed'} and perf.get('workload_started') is False))
+            probe = (perf and perf.get('status') == 'confirmed'
+                     and perf.get('phase') == 'runtime_identity' and perf.get('workload_started') is False)
+            startup = preparing or probe
             if not startup and row.get('performance_window_reason') and (not perf or perf.get('status') != 'running'):
                 continue
-            start = perf.get('probe_started_at') if startup else (
-                perf.get('workload_started_at') if perf else row.get('started_at'))
+            if startup:
+                start = accepted if preparing else perf.get('probe_started_at')
+            else:
+                start = perf.get('workload_started_at') if perf else row.get('started_at')
             if not number(start) or now < start:
                 continue
             expected = None if startup else (row.get('runtime_hint') or {}).get('expected_seconds')
@@ -197,7 +204,8 @@ def snapshot(root, state, monitor_url, *, now=None):
                 deadline = max(deadline, report['reported_at']+report['remaining_seconds']+120)
             if now <= deadline:
                 continue
-            summary = (f'{now-start:.0f}s in startup; measurement has not started.' if startup else
+            summary = (f'{now-start:.0f}s in startup; no measurement receipt yet.' if preparing and not perf else
+                       f'{now-start:.0f}s in startup; measurement has not started.' if startup else
                        f'{now-start:.0f}s execution; {expected:g}s estimate. Progress unverified.')
             if not record:
                 event_id = hashlib.sha256(('runtime-overrun'+key).encode()).hexdigest()
