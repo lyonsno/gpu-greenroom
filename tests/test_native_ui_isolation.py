@@ -132,3 +132,31 @@ witness.main()
     assert result.returncode != 0 and report['phase'] == 'failed'
     assert report['native_requested'] is True and report['native'] is False
     assert 'native UI disabled' in report['error'] and not (tmp_path / 'queue').exists()
+
+
+@pytest.mark.parametrize('isolated', [True, False])
+def test_receipt_uses_launch_environment_even_if_worker_flag_changes(tmp_path, monkeypatch, isolated):
+    import json
+    from gpu_queue.queue import GPUQueue
+    from gpu_queue.models import JobRequest
+
+    queue = GPUQueue(tmp_path / 'queue')
+    key = performance_window.DISABLE_NATIVE_UI
+    monkeypatch.setenv(key, '1' if isolated else '0')
+    req = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                     command_env={key: '0' if isolated else '1'},
+                     command_argv=[sys.executable, '-c',
+                                   f"import os,pathlib; pathlib.Path('seen').write_text(os.getenv('{key}',''))"])
+    queue.submit(req)
+    settle = queue._quiesce_owned_child
+    def change_worker_flag(*args, **kw):
+        result = settle(*args, **kw)
+        assert (tmp_path/'seen').read_text() == ('1' if isolated else '')
+        monkeypatch.setenv(key, '0' if isolated else '1')
+        return result
+    monkeypatch.setattr(queue, '_quiesce_owned_child', change_worker_flag)
+    assert queue.run_one({})
+    receipt = json.loads((queue.queue_dir / 'done' / req.job_id / 'receipt.json').read_text())
+    expected = '1' if isolated else None
+    assert receipt['injected_env'].get(key) == expected
+    assert receipt['effective_env'].get(key) == expected

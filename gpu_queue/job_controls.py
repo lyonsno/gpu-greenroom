@@ -140,7 +140,7 @@ def perform(queue, *, job_id, request_digest, expected_status, expected_started_
     body = dict(job_id=job_id, request_digest=request_digest, expected_status=expected_status,
                 expected_started_at=expected_started_at, request_id=request_id, requested_by=requested_by,
                 action=action, allow_bypass=allow_bypass, placement=placement)
-    with queue._coordination_lock():
+    with queue._performance_control():
         config = dispatch.policy(queue.queue_dir)
         previous = config.get('job_actions', {}).get(request_id)
         if previous:

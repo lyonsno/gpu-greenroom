@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -317,6 +317,130 @@ def assert_current(request, report):
             raise ValueError('validated input changed or disappeared') from error
         if current != previous:
             raise ValueError(f"validated input changed: {previous['path']}")
+
+
+@dataclass
+class Launch:
+    argv: list
+    cwd: str | None
+    env: dict | None
+    timeout: float | None
+    defaults: dict
+    ignored: dict
+    substitutions: dict
+    config: dict
+
+
+def resolve_launch(request, job_types):
+    """One interpretation of a submitted command, used for admission and execution."""
+    from .queue import _safe_substitute
+
+    if request.command_argv is not None:
+        if not request.command_argv:
+            raise ValueError("Structured command argv must not be empty")
+        return Launch(list(request.command_argv), request.command_cwd, request.command_env,
+                      request.command_timeout, {}, {}, {}, {})
+
+    definition = job_types.get(request.job_type)
+    if definition is None:
+        raise ValueError(f'Unknown job type: {request.job_type}')
+    config = {'cmd': definition} if isinstance(definition, list) else definition
+    if not isinstance(config, dict):
+        raise ValueError('invalid registered command definition')
+    template = config.get('cmd')
+    defaults = config.get('defaults', {})
+    if (not isinstance(template, list) or not template or not all(isinstance(s, str) for s in template)
+            or not isinstance(defaults, dict)):
+        raise ValueError('invalid registered command template or defaults')
+    params = {k:v for k,v in request.params.items() if k not in {'cwd','env','input_path','output_dir'}}
+    subs = {**defaults, **params, 'input_path':request.input_path, 'output_dir':request.output_dir}
+    ignored = {k:v for k,v in params.items() if '{' + k + '}' not in ' '.join(template)}
+    argv = [_safe_substitute(part, subs) for part in template]
+    env = config.get('env')
+    if isinstance(request.params.get('env'), dict):
+        env = {**(env or {}), **request.params['env']}
+    return Launch(argv, request.params.get('cwd', config.get('cwd')), env, config.get('timeout'),
+                  defaults, ignored, subs, config)
+
+
+def launch_binding(path, request, job_types, launch):
+    """Record the worker's concrete paths and a digest, never its environment."""
+    if launch.cwd is not None and (not isinstance(launch.cwd, str) or not launch.cwd):
+        raise ValueError('invalid command directory')
+    env = launch.env if launch.env is not None else {}
+    if not isinstance(env, dict) or not all(isinstance(k,str) and k and '=' not in k and '\0' not in k
+                                            and isinstance(v,str) and '\0' not in v for k,v in env.items()):
+        raise ValueError('invalid command environment')
+    if launch.timeout is not None and (type(launch.timeout) not in (int,float)
+                                       or not math.isfinite(launch.timeout) or launch.timeout <= 0):
+        raise ValueError('invalid command timeout')
+    cwd = Path(launch.cwd or os.getcwd()).absolute()
+    search = os.pathsep.join(str(cwd / p) for p in os.get_exec_path({**os.environ, **env}))
+    program = executable(launch.argv, cwd, {'PATH': search})
+    binding = {'cwd':str(cwd), 'executable':program}
+    if request.command_argv is None:
+        binding.update(job_type=request.job_type, definition=digest(job_types[request.job_type]),
+                       from_registry=getattr(job_types, 'from_registry', False))
+    check_launch(path, binding)
+    return binding
+
+
+def check_launch(path, binding):
+    cwd = Path(binding['cwd'])
+    program = Path(binding['executable'])
+    if not cwd.is_dir() or not os.access(cwd, os.X_OK):
+        raise ValueError(f'validated input directory is unavailable: {cwd}')
+    if not program.is_file() or not os.access(program, os.X_OK):
+        raise ValueError(f'validated input is not executable: {program}')
+    if binding.get('from_registry'):
+        from .cli import _load_job_types
+        current = _load_job_types(path.parent.parent, strict=True)
+        if digest(current.get(binding['job_type'])) != binding['definition']:
+            raise ValueError('registered command changed since worker validation')
+
+
+class InvalidPendingInput(ValueError):
+    def __init__(self, path, request, error):
+        super().__init__(str(error))
+        self.path = path
+        self.request = request
+
+
+def input_stamp(path):
+    """Cheap invalidation hint only. Never authorizes a launch."""
+    report = path / 'validation.json'
+    if not report.exists():
+        return None
+    request, _ = dispatch.read_request(path / 'request.json')
+    cwd = Path(request['command_cwd'])
+    program = Path(request['command_argv'][0])
+    if not cwd.is_dir() or not os.access(cwd, os.X_OK):
+        raise ValueError(f'validated input directory is unavailable: {cwd}')
+    if not program.is_file() or not os.access(program, os.X_OK):
+        raise ValueError(f'validated input is not executable: {program}')
+    bindings = json.loads(report.read_text())['bindings']
+    # Output writes in the same directory do not invalidate the command.
+    directory = cwd.stat()
+    stamps = [(directory.st_dev, directory.st_ino, directory.st_mode)]
+    for item in [report, *(Path(entry['path']) for entry in bindings)]:
+        s = item.stat()
+        stamps.append((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    return digest(stamps)
+
+
+def assert_pending(path, request):
+    report = path / 'validation.json'
+    if CAPABILITY in request.required_worker_capabilities or report.exists():
+        try:
+            before = input_stamp(path)
+            assert_current(request, json.loads(report.read_text()))
+            if before != input_stamp(path):
+                raise ValueError('validated input changed during verification')
+            return before
+        except OSError as error:
+            raise InvalidPendingInput(path, request, f'validated input unavailable: {error}') from error
+        except (ValueError, TypeError, KeyError, IndexError) as error:
+            raise InvalidPendingInput(path, request, error) from error
 
 
 def submit_prepared(queue, plan):

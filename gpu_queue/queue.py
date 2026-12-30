@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import admission, dispatch, performance_window
+from . import admission, dispatch, performance_admission, performance_window
 
 import ctypes
 import fcntl
@@ -747,6 +747,7 @@ class GPUQueue:
                 contention_class="panic",
                 escalate=True,
             )
+            retired = self._retire_paused_starts_locked()
             running_dir = self.queue_dir / "running"
             running_job_names: list[str] = []
             if running_dir.is_dir():
@@ -849,6 +850,7 @@ class GPUQueue:
             "triggered_at": time.time(),
         }
         self._write_json_atomic(receipt_path, report)
+        self._notify_withdrawn_starts(retired)
         return report
 
     def request_cancel(self, **kwargs) -> dict:
@@ -1078,6 +1080,49 @@ class GPUQueue:
             "pause_state": state,
         }
 
+    @contextmanager
+    def _performance_control(self):
+        retired = []
+        try:
+            with self._coordination_lock():
+                starts = list(performance_admission.starts_locked(self.queue_dir))
+                try:
+                    yield
+                finally:
+                    if starts:
+                        retired.extend(performance_admission.retire_displaced_locked(self.queue_dir, starts))
+        finally:
+            self._notify_withdrawn_starts(retired)
+
+    def _retire_paused_starts_locked(self):
+        retired = []
+        try:
+            retired.extend(performance_admission.retire_starts_locked(self.queue_dir))
+        except (ValueError, OSError) as error:
+            # Pause and panic must remain effective. Resume retries before
+            # removing the marker and cannot reuse an unretired answer.
+            print(f'Performance confirmation withdrawal failed: {error}', file=sys.stderr)
+        return retired
+
+    def _notify_withdrawn_starts(self, retired):
+        if not retired:
+            return
+        ids = ', '.join(item['job_id'] for item in retired)
+        report = {'action': 'pause-withdrawal', 'attempts': retired, 'requested_at': time.time(),
+                  'human_observation': 'unverified'}
+        try:
+            performance_window.native_notice(
+                'Greenroom: measurement not started',
+                f'{ids} did not start. You no longer need to keep the machine quiet for this work. '
+                'Any retry will need a new confirmation.', 2)
+            report['status'] = 'submitted'
+        except Exception as error:
+            report.update(status='failed', error=str(error))
+        try:
+            self._write_json_atomic(self.control_receipts_dir / f'{time.time_ns()}-pause-withdrawal.json', report)
+        except OSError as error:
+            print(f'Performance withdrawal receipt failed: {error}', file=sys.stderr)
+
     def pause(
         self,
         *,
@@ -1088,12 +1133,15 @@ class GPUQueue:
     ) -> dict:
         """Linearize queued-to-running pause and return the native acknowledgement."""
         with self._coordination_lock():
-            return self._pause_locked(
+            ack = self._pause_locked(
                 owner=owner,
                 epoch=epoch,
                 contention_class=contention_class,
                 requested_at=requested_at,
             )
+            retired = self._retire_paused_starts_locked()
+        self._notify_withdrawn_starts(retired)
+        return ack
 
     def resume(
         self,
@@ -1131,6 +1179,7 @@ class GPUQueue:
                 if isinstance(started_pause_at, (int, float))
                 else None
             )
+            retired = list(performance_admission.retire_starts_locked(self.queue_dir))
             self.pause_path.unlink()
             self._emit_event_locked(
                 "queue_resumed",
@@ -1143,7 +1192,7 @@ class GPUQueue:
                     "previous_contention_class": existing.get("contention_class"),
                 },
             )
-            return {
+            ack = {
                 "schema": PAUSE_ACK_SCHEMA,
                 "action": "resume",
                 "owner": owner,
@@ -1155,6 +1204,8 @@ class GPUQueue:
                 "paused_seconds": paused_seconds,
                 "previous_pause": existing,
             }
+        self._notify_withdrawn_starts(retired)
+        return ack
 
     def is_paused(self) -> bool:
         return self.pause_path.exists()
@@ -1210,6 +1261,10 @@ class GPUQueue:
                         raise RuntimeError(
                             "unresolved running workload blocks external lease claim"
                         )
+                    return None
+                if any(performance_admission.starts_locked(self.queue_dir)):
+                    if raise_on_blocked:
+                        raise RuntimeError('confirmed measurement has priority over external lease')
                     return None
                 current = self._refresh_lease_observation_locked()
                 replacing_handoff = False
@@ -1880,7 +1935,7 @@ class GPUQueue:
 
         Uses the short transition lock shared with run_one().
         """
-        with self._coordination_lock():
+        with self._performance_control():
             pending_dir = next((self.queue_dir / sub / job_id for sub in ('pending', 'deferred')
                                 if (self.queue_dir / sub / job_id).is_dir()), None)
             if pending_dir is None:
@@ -1977,7 +2032,7 @@ class GPUQueue:
         value=dispatch.validate(value)
         if not isinstance(owner,str) or not owner.strip():
             raise ValueError('dispatch policy owner must be explicit')
-        with self._coordination_lock():
+        with self._performance_control():
             try:
                 current=dispatch.policy(self.queue_dir)
             except (ValueError,OSError):
@@ -2221,6 +2276,27 @@ class GPUQueue:
                 manifest[relative] = cls._file_artifact(path, recorded_path=relative)
         return [manifest[path] for path in sorted(manifest)]
 
+    def _fail_invalid_input_locked(self, error, worker):
+        job_dir, request = error.path, error.request
+        offer = performance_admission.read_offer(job_dir) if request.performance_window else None
+        state = JobState.from_json((job_dir / 'status.json').read_text())
+        state.status = JobStatus.FAILED
+        state.finished_at = time.time()
+        state.exit_code = -1
+        state.failure_phase = 'validation-invalidated'
+        state.error_message = str(error)
+        dispatch.atomic_write(job_dir / 'status.json', json.loads(state.to_json()))
+        receipt = {
+            'job_id': request.job_id, 'status': 'failed', 'exit_code': -1,
+            'failure_phase': state.failure_phase, 'error_message': str(error),
+            'execution_started': False, 'worker': worker,
+            'requested_route': request.route_identity, 'finished_at': state.finished_at}
+        dispatch.atomic_write(job_dir / 'receipt.json', receipt)
+        failed = self._move_job(job_dir, 'failed')
+        if offer and offer.get('decision', {}).get('action') == 'start':
+            return failed, request, receipt
+        return None
+
     def run_one(self, job_types: dict, *, claimant: dict | None = None) -> bool:
         """Pick and run the next pending job under flock.
 
@@ -2231,7 +2307,6 @@ class GPUQueue:
         Returns True if a job was run, False if queue was empty.
         """
         from .job_controls import recover as recover_operator_jobs
-        from . import performance_admission
         try:
             recover_operator_jobs(self)
         except (ValueError,KeyError,TypeError,OSError) as error:
@@ -2248,7 +2323,9 @@ class GPUQueue:
             return False
 
         performance_notice = None
+        retired = []
         confirmed_offer = None
+        launch = None
         eligible_paths = None
         try:
             with self._coordination_lock():
@@ -2263,6 +2340,12 @@ class GPUQueue:
 
                 self._promote_due_performance_jobs()
 
+                try:
+                    min_free = int(
+                        os.environ.get("GPU_GREENROOM_MIN_FREE_BYTES", str(self.min_free_bytes))
+                    )
+                except ValueError:
+                    min_free = self.min_free_bytes
                 effective_claimant = claimant or worker_identity()
                 try:
                     dispatch_policy=dispatch.policy(self.queue_dir)
@@ -2280,25 +2363,27 @@ class GPUQueue:
                         if performance_admission.CAPABILITY not in effective_claimant.get('capabilities', []):
                             return False
                         performance_admission.recover_cancellations_locked(self)
-                        choices = performance_admission.ordered(self.queue_dir, dispatch_policy, prepare=True)
+                        choices, launch = performance_admission.advance_locked(
+                            self.queue_dir, dispatch_policy, effective_claimant, min_free, job_types, retired,
+                        )
                         job_dir, confirmed_offer = choices[0] if choices else (None, None)
                         eligible_paths = {path for path, _ in choices}
                     else:
                         job_dir = self._next_pending(dispatch_policy)
+                except admission.InvalidPendingInput as error:
+                    performance_notice = self._fail_invalid_input_locked(error, effective_claimant)
+                    return True
                 except (ValueError,KeyError,TypeError,OSError) as error:
                     dispatch.atomic_write(self.queue_dir/'dispatch-error.json',
                         {'schema':'gpu-greenroom.dispatch-error.v1','phase':'dispatch-policy','error':str(error),
                          'observed_at':time.time(),'worker':effective_claimant})
                     return False
-                if job_dir is None:
+                # A parked measurement still needs the normal disk watchdog.
+                if job_dir is None and not (
+                    dispatch_policy['schema'] == dispatch.PERFORMANCE_SCHEMA
+                    and any((self.queue_dir / 'pending').iterdir())
+                ):
                     return False
-
-                try:
-                    min_free = int(
-                        os.environ.get("GPU_GREENROOM_MIN_FREE_BYTES", str(self.min_free_bytes))
-                    )
-                except ValueError:
-                    min_free = self.min_free_bytes
                 if min_free > 0:
                     try:
                         free_bytes = shutil.disk_usage(self.queue_dir).free
@@ -2309,6 +2394,7 @@ class GPUQueue:
                             owner="gpu-greenroom:watchdog",
                             contention_class="disk_headroom_low",
                         )
+                        retired.extend(self._retire_paused_starts_locked())
                         dispatch.atomic_write(
                             self.queue_dir / "dispatch-error.json",
                             {
@@ -2323,6 +2409,8 @@ class GPUQueue:
                         )
                         return False
 
+                if job_dir is None:
+                    return False
                 raw_request, request_digest = dispatch.read_request(job_dir / 'request.json')
                 request = JobRequest.from_json(json.dumps(raw_request))
                 try:
@@ -2344,25 +2432,11 @@ class GPUQueue:
                 ):
                     return False
 
-                if admission.CAPABILITY in request.required_worker_capabilities or (job_dir / 'validation.json').exists():
-                    try:
-                        validation = json.loads((job_dir / 'validation.json').read_text())
-                        admission.assert_current(request, validation)
-                    except (OSError, ValueError, TypeError, KeyError) as error:
-                        state = JobState.from_json((job_dir / 'status.json').read_text())
-                        state.status = JobStatus.FAILED
-                        state.finished_at = time.time()
-                        state.exit_code = -1
-                        state.failure_phase = 'validation-invalidated'
-                        state.error_message = str(error)
-                        dispatch.atomic_write(job_dir / 'status.json', json.loads(state.to_json()))
-                        dispatch.atomic_write(job_dir / 'receipt.json', {
-                            'job_id': request.job_id, 'status': 'failed', 'exit_code': -1,
-                            'failure_phase': state.failure_phase, 'error_message': str(error),
-                            'execution_started': False, 'worker': effective_claimant,
-                            'requested_route': request.route_identity, 'finished_at': state.finished_at})
-                        self._move_job(job_dir, 'failed')
-                        return True
+                try:
+                    admission.assert_pending(job_dir, request)
+                except admission.InvalidPendingInput as error:
+                    performance_notice = self._fail_invalid_input_locked(error, effective_claimant)
+                    return True
 
                 # Pause creation shares this short-lived transition lock, so
                 # returning from pause means no later pending-to-running move
@@ -2442,93 +2516,25 @@ class GPUQueue:
                     flush=True,
                 )
 
-            # Structured command jobs carry exact argv and bypass the global
-            # job-type registry and all template substitution.
             is_command_job = request.command_argv is not None
-            raw_config = job_types.get(request.job_type)
-            if not is_command_job and raw_config is None:
+            try:
+                launch = launch or admission.resolve_launch(request, job_types)
+            except (ValueError, TypeError, KeyError) as error:
                 state.status = JobStatus.FAILED
                 state.finished_at = time.time()
                 state.failure_phase = "dispatch"
-                state.error_message = f"Unknown job type: {request.job_type}"
+                state.error_message = str(error)
                 state.exit_code = -1
                 (job_dir / "status.json").write_text(state.to_json())
                 self._move_job(job_dir, "failed")
                 return True
 
-            if is_command_job:
-                if not request.command_argv:
-                    state.status = JobStatus.FAILED
-                    state.finished_at = time.time()
-                    state.failure_phase = "dispatch"
-                    state.error_message = "Structured command argv must not be empty"
-                    state.exit_code = -1
-                    (job_dir / "status.json").write_text(state.to_json())
-                    self._move_job(job_dir, "failed")
-                    return True
-                cmd_template = list(request.command_argv)
-                job_cwd = request.command_cwd
-                job_env = request.command_env
-                job_defaults = {}
-                job_timeout = request.command_timeout
-            elif isinstance(raw_config, list):
-                # Bare list: backwards compat
-                cmd_template = raw_config
-                job_cwd = None
-                job_env = None
-                job_defaults = {}
-                job_timeout = None
-            else:
-                # Rich dict config
-                cmd_template = raw_config["cmd"]
-                job_cwd = raw_config.get("cwd")
-                job_env = raw_config.get("env")
-                job_defaults = raw_config.get("defaults", {})
-                job_timeout = raw_config.get("timeout")  # None = no timeout
-
-            if is_command_job or isinstance(raw_config, list):
-                source_attestation_mode = None
-                runtime_identity_template = None
-                artifact_manifest_patterns = None
-            else:
-                source_attestation_mode = raw_config.get("source_attestation")
-                runtime_identity_template = raw_config.get("runtime_identity_cmd")
-                artifact_manifest_patterns = raw_config.get("artifact_manifest")
-
-            if is_command_job:
-                cmd = list(cmd_template)
-                ignored_params = {}
-                substitutions = {}
-            else:
-                # Per-job overrides: cwd and env from params (removed before template subs)
-                override_keys = {"cwd", "env"}
-                reserved = {"input_path", "output_dir"}
-                if "cwd" in request.params:
-                    job_cwd = request.params["cwd"]
-                if "env" in request.params and isinstance(request.params.get("env"), dict):
-                    job_env = {**(job_env or {}), **request.params["env"]}
-                safe_params = {
-                    key: value for key, value in request.params.items()
-                    if key not in reserved and key not in override_keys
-                }
-                substitutions = {
-                    **job_defaults,
-                    **safe_params,
-                    "input_path": request.input_path,
-                    "output_dir": request.output_dir,
-                }
-
-                template_str = " ".join(cmd_template)
-                used_keys = {
-                    key for key in substitutions
-                    if "{" + key + "}" in template_str
-                }
-                ignored_params = {
-                    key: value for key, value in safe_params.items()
-                    if key not in used_keys and key not in reserved
-                }
-
-                cmd = [_safe_substitute(part, substitutions) for part in cmd_template]
+            cmd, job_cwd, job_env = launch.argv, launch.cwd, launch.env
+            job_defaults, job_timeout = launch.defaults, launch.timeout
+            ignored_params, substitutions = launch.ignored, launch.substitutions
+            source_attestation_mode = launch.config.get("source_attestation")
+            runtime_identity_template = launch.config.get("runtime_identity_cmd")
+            artifact_manifest_patterns = launch.config.get("artifact_manifest")
             from .producer_checkpoints import assert_current as assert_producer_checkpoint
             from .producer_checkpoints import typed_command_metadata
             try:
@@ -3062,7 +3068,11 @@ class GPUQueue:
             effective_env = job_env
             if job_env and performance_window.DISABLE_NATIVE_UI in job_env:
                 effective_env = dict(job_env)
-                performance_window.inherit_ui_isolation(effective_env)
+                key = performance_window.DISABLE_NATIVE_UI
+                if key in run_env:
+                    effective_env[key] = run_env[key]
+                else:
+                    effective_env.pop(key)
             injected_env = {
                 key: run_env[key]
                 for key in (
@@ -3223,6 +3233,7 @@ class GPUQueue:
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
+            self._notify_withdrawn_starts(retired)
             if performance_notice is not None:
                 try:
                     performance_window.notify_completion(*performance_notice)

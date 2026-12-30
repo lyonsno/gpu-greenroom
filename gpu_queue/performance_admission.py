@@ -1,14 +1,17 @@
 """Pending performance offers. An answer is not execution ownership."""
 
+import fcntl
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import time
 import uuid
 
-from . import dispatch, performance_window
-from .models import JobState, JobStatus
+from . import admission, dispatch, performance_window
+from .models import JobRequest, JobState, JobStatus
 
 CAPABILITY = 'performance-admission.v1'
 SCHEMA = 'gpu-greenroom.performance-offer.v1'
@@ -33,7 +36,8 @@ def read_offer(path, *, digest=None):
     if (not isinstance(offer, dict) or offer.get('schema') != SCHEMA
             or offer.get('job_id') != path.name or offer.get('request_digest') != digest
             or not _matches(offer.get('attempt_id'), r'[a-f0-9]{32}')
-            or not _time(offer.get('offered_at'))):
+            or not _time(offer.get('offered_at'))
+            or ('place_at' in offer and not _time(offer['place_at']))):
         raise ValueError('performance offer identity changed or is unverified')
     decision = offer.get('decision')
     if 'decision' in offer:
@@ -63,12 +67,19 @@ def _binding(root, config):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def _offer(path, digest, prior):
+def _offer(path, digest, prior, worker=None, stamp=None, launch=None):
     if prior:
         history = path / 'performance-offers' / (prior['attempt_id'] + '.json')
         dispatch.atomic_write(history, prior)
     value = {'schema': SCHEMA, 'job_id': path.name, 'request_digest': digest,
              'attempt_id': uuid.uuid4().hex, 'offered_at': time.time()}
+    value['place_at'] = prior.get('place_at', prior['offered_at']) if prior else value['offered_at']
+    if launch is not None:
+        value['launch'] = launch
+    if worker is not None:
+        value['worker'] = worker
+    if stamp is not None:
+        value['input_stamp'] = stamp
     dispatch.atomic_write(path / OFFER, value)
     return value
 
@@ -98,29 +109,210 @@ def recover_cancellations_locked(queue):
             _cancel_locked(queue, path, offer)
 
 
-def ordered(root, config, *, prepare=False, proposed=None):
-    """Apply the existing ordering to the jobs that can actually run."""
-    paths = dispatch.pending_order(root, config)
-    if config['schema'] != dispatch.PERFORMANCE_SCHEMA:
-        return [(path, None) for path in paths]
-    choices = {}
-    binding = _binding(root, config)
-    now = time.time()
-    for path in paths:
+def _retire(path, offer):
+    history = path / 'performance-offers'
+    history.mkdir(exist_ok=True)
+    (path / OFFER).rename(history / (offer['attempt_id'] + '.json'))
+    return {'job_id': path.name, 'attempt_id': offer['attempt_id']}
+
+
+def starts_locked(root):
+    for path in (root / 'pending').iterdir():
+        if (path / OFFER).is_file():
+            offer = read_offer(path)
+            if offer and offer.get('decision', {}).get('action') == 'start':
+                yield path, offer
+
+
+def retire_starts_locked(root):
+    for path, offer in starts_locked(root):
+        yield _retire(path, offer)
+
+
+def retire_displaced_locked(root, starts):
+    """Before releasing a control edit, consume any displaced permission once."""
+    from .job_controls import order
+    config = dispatch.policy(root)
+    for path, offer in starts:
+        cancelled = root / 'cancelled' / path.name
+        if cancelled.is_dir() and not path.exists():
+            yield _retire(cancelled, offer)
+        elif not order(root, [path], config) or offer['decision']['admission'] != _binding(root, config):
+            yield _retire(path, offer)
+
+
+def _worker_blocker(path, offer):
+    from .queue import GPUQueue
+    worker = (offer or {}).get('worker')
+    if not isinstance(worker, dict):
+        return 'Waiting for a current worker'
+    pid, started = worker.get('pid'), worker.get('start')
+    if (type(pid) is not int or pid < 1 or not started
+            or GPUQueue._process_start_identity(pid) != started):
+        return 'Waiting for a current worker'
+    if worker.get('blocked'):
+        return worker['blocked']
+    minimum = worker.get('min_free_bytes')
+    if type(minimum) is not int:
+        return 'Worker disk headroom requirement unavailable'
+    if minimum > 0 and shutil.disk_usage(path).free < minimum:
+        return 'Waiting for worker disk headroom'
+    if not isinstance(offer.get('launch'), dict):
+        return 'Waiting for worker launch validation'
+    if (offer.get('decision') or {}).get('action') == 'start':
+        # Preserve the decision through the worker's final content check.
+        # A metadata change alone doesn't prove the input changed.
+        return None
+    try:
+        admission.check_launch(path, offer['launch'])
+        if admission.input_stamp(path) != offer.get('input_stamp'):
+            return 'Waiting for worker input validation'
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return 'Waiting for worker input validation'
+    return None
+
+
+def _worker_offer(job, claimant, min_free, job_types):
+    from .queue import GPUQueue, required_worker_capabilities
+    missing = required_worker_capabilities(job).difference(claimant['capabilities'])
+    pid = os.getpid()
+    worker = {'pid': pid, 'start': GPUQueue._process_start_identity(pid), 'min_free_bytes': min_free}
+    if missing:
+        worker['blocked'] = 'Worker lacks ' + ', '.join(sorted(missing))
+    elif job.command_argv is None and job.job_type not in job_types:
+        worker['blocked'] = 'Worker lacks job type ' + job.job_type
+    return worker
+
+
+def _next(root, config):
+    """Pick one question. An offer owns its place through reminder and Start."""
+    from .job_controls import order
+
+    ordinary = set()
+    candidates = {}
+    for path in dispatch.pending_order(root, config):
         request, digest = dispatch.read_request(path / 'request.json')
         if not request.get('performance_window'):
-            choices[path] = None
+            ordinary.add(path)
             continue
-        offer = read_offer(path, digest=digest)
-        decision = offer.get('decision', {}) if offer else {}
-        if decision.get('action') == 'start' and decision['admission'] == binding:
-            choices[path] = offer
-        elif path == proposed:
-            choices[path] = offer
-        elif prepare and (offer is None or decision.get('action') == 'start'
-                          or (decision.get('action') == 'defer' and decision['deferred_until'] <= now)):
-            _offer(path, digest, offer)
-    return [(path, choices[path]) for path in dispatch.pending_order(root, config, eligible=choices)]
+        candidates[path] = (request, digest, read_offer(path, digest=digest))
+
+    runnable = [(p, None) for p in dispatch.pending_order(root, config, eligible=ordinary)]
+    if not candidates:
+        return runnable, None
+
+    def rank(path):
+        request, _, item = candidates[path]
+        if item and item.get('worker'):
+            return (0, item.get('place_at', item['offered_at']), path.name)
+        return (1, request['submitted_at'], path.name)
+
+    # Only deliberate operator placement can move ahead of an existing
+    # question. Even placement cannot take a slot already granted to Start.
+    starts = [p for p, (_, _, item) in candidates.items()
+              if item and item.get('decision', {}).get('action') == 'start']
+    path = min(starts, key=rank) if starts else order(root, sorted(candidates, key=rank), config)[0]
+    request, digest, offer = candidates[path]
+    decision = (offer or {}).get('decision', {})
+    if decision.get('action') != 'start':
+        if decision.get('action') == 'cancel' or decision.get('deferred_until', 0) > time.time():
+            return runnable, None
+        # Would this measurement actually win the next dispatch?
+        order_now = dispatch.pending_order(root, config, eligible=ordinary | {path})
+        if not order_now or order_now[0] != path:
+            return runnable, None
+    return runnable, (path, JobRequest.from_json(json.dumps(request)), digest, offer)
+
+
+def plan(root, config):
+    """Read-only view shared by the monitor, native prompt and lease clients."""
+    if config['schema'] != dispatch.PERFORMANCE_SCHEMA:
+        return [(path, None) for path in dispatch.pending_order(root, config)], None
+    runnable, slot = _next(root, config)
+    if not slot:
+        return runnable, None
+    path, _, _, offer = slot
+    if not offer or _worker_blocker(path, offer):
+        return runnable, None
+    decision = offer.get('decision')
+    if decision and decision.get('admission') == _binding(root, config):
+        return [(path, offer), *runnable], None
+    return runnable, None if decision else path
+
+
+def ordered(root, config):
+    return plan(root, config)[0]
+
+
+def _validated_launch(path, job, job_types, expected=None):
+    try:
+        launch = admission.resolve_launch(job, job_types)
+        binding = admission.launch_binding(path, job, job_types, launch)
+        if expected is not None and binding != expected:
+            raise ValueError('command changed after performance confirmation')
+        return binding, launch
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+        raise admission.InvalidPendingInput(path, job, error) from error
+
+
+def advance_locked(root, config, claimant, min_free, job_types, retired):
+    """Only the worker, holding both locks, creates or consumes an offer."""
+    ordinary, slot = _next(root, config)
+    if not slot:
+        return ordinary, None
+    path, job, digest, offer = slot
+    worker = _worker_offer(job, claimant, min_free, job_types)
+    issuer = (offer or {}).get('worker')
+    decision = (offer or {}).get('decision', {})
+    accepted = decision.get('action') == 'start'
+    if accepted:
+        # Never silently renew permission for a different worker definition,
+        # a retired issuer or a superseded quiet window.
+        if (decision['admission'] != _binding(root, config) or _worker_blocker(path, offer)
+                or (issuer['pid'] == worker['pid'] and worker != issuer)):
+            retired.append(_retire(path, offer))
+            offer = None
+        elif worker.get('blocked'):
+            return [], None
+        else:
+            admission.assert_pending(path, job)
+            _, launch = _validated_launch(path, job, job_types, offer['launch'])
+            return [(path, offer), *ordinary], launch
+
+    current = offer and not decision and not _worker_blocker(path, offer)
+    if current and issuer['pid'] != worker['pid']:
+        return ordinary, None
+    if worker.get('blocked'):
+        if worker != issuer or decision:
+            _offer(path, digest, offer, worker)
+        return ordinary, None
+
+    binding, _ = _validated_launch(path, job, job_types)
+    if current and worker == issuer and binding == offer['launch']:
+        return ordinary, None
+    stamp = admission.assert_pending(path, job)
+    if offer and not decision and worker == issuer and binding == offer.get('launch'):
+        # A metadata-only change does not require another prompt.
+        dispatch.atomic_write(path / OFFER, {**offer, 'input_stamp':stamp})
+    else:
+        _offer(path, digest, offer, worker, stamp, binding)
+    return ordinary, None
+
+
+def can_prompt(root, *, running, paused, lease_blocker, already_open=False):
+    """Read-only availability check. Only the worker claims execution."""
+    if running or paused or lease_blocker:
+        return False
+    # An empty worker poll takes flock too. An open dialog follows actual
+    # claims, not that transient probe. Start still checks exclusive access.
+    if already_open:
+        return True
+    try:
+        with (root / 'gpu.lock').open('rb') as probe:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+    except OSError:
+        return False
 
 
 def offer_projection(root, path, config, *, digest):
@@ -129,6 +321,9 @@ def offer_projection(root, path, config, *, digest):
         return None
     decision = offer.get('decision') or {}
     state = decision.get('action', 'waiting')
+    if state in ('waiting', 'start') and (blocker := _worker_blocker(path, offer)):
+        return {'attempt_id': offer['attempt_id'], 'offered_at': offer['offered_at'],
+                'status': 'blocked', 'reason': blocker, 'deferred_until': None}
     if state == 'start' and _binding(root, config) != decision['admission']:
         state = 'reconfirming'
     return {'attempt_id': offer['attempt_id'], 'offered_at': offer['offered_at'],
@@ -170,24 +365,27 @@ def answer(queue, *, job_id, request_digest, attempt_id, request_id, action, sou
             raise ValueError('clock predates the current performance offer')
         decision = {'action': action, 'request_id': request_id, 'source': source, 'decided_at': now}
         if action == 'start':
-            running = list((root / 'running').iterdir())
-            if queue.is_paused() or len(running) > 1 or queue._external_execution_blocked_locked():
+            if any((root / 'running').iterdir()):
+                raise ValueError('GPU busy with another job. The measurement is still queued.')
+            if queue.is_paused() or queue._external_execution_blocked_locked():
                 raise ValueError('Measurement is not next: queue paused or external holder')
-            choices = ordered(root, config, proposed=pending)
-            if not choices or choices[0][0] != pending:
-                raise ValueError('Measurement is not next: queue paused, external holder, or earlier eligible work')
+            stamp = admission.assert_pending(pending, JobRequest.from_json((pending / 'request.json').read_text()))
+            if offer.get('launch'):
+                admission.check_launch(pending, offer['launch'])
+            if stamp != offer.get('input_stamp'):
+                offer = {**offer, 'input_stamp': stamp}
+                dispatch.atomic_write(pending / OFFER, offer)
+            if blocker := _worker_blocker(pending, offer):
+                raise ValueError('Measurement not next: ' + blocker)
+        _, actionable = plan(root, config)
+        if actionable != pending:
+            raise ValueError('Measurement is not next: earlier work has priority. The measurement is still queued.')
+        if action == 'start':
             # Never block on flock while holding the short coordination lock.
-            if not running:
-                probe = queue._try_execution_lock()
-                if probe is None:
-                    raise ValueError('Measurement cannot start now; execution owner is not verified')
-                probe.close()
-            else:
-                active = JobState.from_json((running[0] / 'status.json').read_text())
-                claim = json.loads((root / 'dispatch-state.json').read_text())
-                if (active.status != JobStatus.RUNNING or active.job_id != running[0].name
-                        or claim.get('job_id') != active.job_id or claim.get('claimed_at') != active.started_at):
-                    raise ValueError('Current execution is not verified')
+            probe = queue._try_execution_lock()
+            if probe is None:
+                raise ValueError('Measurement cannot start now; execution owner is not verified')
+            probe.close()
             decision['admission'] = _binding(root, config)
         elif action == 'defer':
             decision.update(defer_seconds=seconds, deferred_until=now + seconds)

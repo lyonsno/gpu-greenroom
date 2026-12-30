@@ -194,8 +194,7 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
     if error_message:
         message += '\n\n' + error_message
     if spec.get('parked'):
-        message += ('\n\nOther eligible work can run while you decide. '
-                    'Confirm only when you can keep competing activity stopped for the next slot.')
+        message += '\n\nThis measurement is next in Greenroom. Other jobs can run while you decide.'
     if spec.get('attention_url'):
         message = (f"Job: {spec['job_id']}\nOwner: {spec.get('owner') or 'not recorded'}\n\n"
                    f"{spec['reason']}\n\nAn owner notice was saved first; Greenroom shows its delivery status. This alert does not stop the job. "
@@ -223,10 +222,14 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
         fields = (
                 ('AlertHeader', 'Greenroom: performance measurement'), ('AlertMessage', message),
                 ('DefaultButtonTitle', 'Cancel run'),
-                ('AlternateButtonTitle', 'Confirm for next slot' if spec.get('parked') else 'Start measurement'),
+                ('AlternateButtonTitle', 'Start measurement'),
                 ('OtherButtonTitle', 'Remind me later'), ('TextFieldTitles', 'Remind me in (minutes)'),
                 ('TextFieldValues', '5'))
-        if spec.get('attention_url'):
+        if spec.get('admission_error'):
+            fields = (('AlertHeader', 'Greenroom: decision not applied'),
+                      ('AlertMessage', f"{error_message}\n\nJob: {spec['job_id']}\nCheck the request in Greenroom."),
+                      ('DefaultButtonTitle', 'Dismiss'))
+        elif spec.get('attention_url'):
             fields = (('AlertHeader','Greenroom: runtime needs attention'),('AlertMessage',message),
                       ('DefaultButtonTitle','Dismiss popup'),('AlternateButtonTitle','Open Greenroom'))
         for name, text in fields:
@@ -266,6 +269,8 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
                 break
             if code != MACH_RCV_TIMED_OUT or not (spec.get('receipt_path') or check_answer):
                 raise OSError(code, 'Native performance response failed')
+        if spec.get('admission_error'):
+            return None
         if response.value == 2:
             value = cf.CFUserNotificationGetResponseValue(notification, key('TextFieldValues'), 0)
             if not value:
@@ -345,6 +350,9 @@ def notify_completion(job_dir, request, receipt):
         level = 1 if outcome == 'finished' else 2
         detail = ("This job's processes have stopped. Its performance window has ended. "
                   'Other measurements may request their own window; this does not certify GPU quietness.')
+        if phase == 'validation-invalidated' and receipt.get('execution_started') is False:
+            detail = ('The measurement did not start because its inputs failed validation. '
+                      'You no longer need to keep the machine quiet for this job.')
     path = Path(job_dir) / ('performance-completion-notice.json' if confirmed else 'performance-ownership-warning.json')
     report = {'schema': 'gpu-greenroom.performance-notification.v1', 'job_id': request.job_id,
               'owner': request.agent_id, 'route': request.route_identity or request.job_type,

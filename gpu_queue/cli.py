@@ -417,9 +417,14 @@ def cmd_operator(args):
     )
 
 
+class _JobRegistry(dict):
+    # In-process callers may supply their own definitions instead of the live file.
+    from_registry = True
+
+
 def _load_job_types(queue_dir, *, strict=False):
     """Load job types from defaults + config file. Called per-job so new types are picked up live."""
-    job_types = dict(DEFAULT_JOB_TYPES)
+    job_types = _JobRegistry(DEFAULT_JOB_TYPES)
     config_path = Path(queue_dir) / "job_types.json"
     if config_path.exists():
         try:

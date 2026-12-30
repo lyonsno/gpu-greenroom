@@ -91,16 +91,23 @@ must advertise `performance-admission.v1`; a pre-v6 reader refuses the policy
 rather than treating an unanswered offer as runnable. Quiesce current execution
 before changing the policy and retain the previous config for rollback.
 
-Native dialogs and the authenticated console answer the same job/digest/offer.
-Other eligible work proceeds while an offer is open. **Confirm for next slot**
-accepts only a job that is next in eligible dispatch order; it can wait for the
-current managed execution to finish without interrupting it. If a different
-managed claim, an external lease change, or a new dispatch-policy epoch
-intervenes, a fresh offer is required. The worker still owns flock and
-revalidates standard admission, including pause, leases, and request validation.
-Confirmation never proves the GPU was quiet.
+The native dialog and authenticated console show one question, bound to
+the same job, request digest and attempt. The worker offers it when the
+measurement can go next. Other eligible work can proceed until you answer.
+While the GPU is occupied, the question is withdrawn. Closing Chrome is
+advice, not a process check.
 
-**Remind me later** schedules a fresh offer without holding a slot.
+**Start measurement** reserves the next available dispatch only if execution
+is free at confirmation. An intervening claim leaves the measurement queued
+without accepting Start. Once accepted, later submissions cannot take that
+slot. The worker rechecks the command and its inputs before execution.
+A pause that blocks the job or a policy change withdraws an unused Start;
+the worker will need a new confirmation. Confirmation is not evidence of
+GPU quietness.
+
+**Remind me later** retains the question's place without reserving execution.
+Later measurements wait behind the reminder, including Quick submissions.
+Explicit queue placement still applies.
 **Cancel run** records unstarted cancellation; it can be restored as a new
 queue entry by the normal console controls. Dismissal alone is not cancellation.
 Decisions and superseded offers are stored with the job, separately from the
