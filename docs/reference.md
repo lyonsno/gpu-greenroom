@@ -477,6 +477,10 @@ environment. A manifest and `--agent-id` cannot be combined. `argv` runs
 with `shell=False`; nothing is reparsed and no template substitution is
 applied. `timeout: null` means no Greenroom-authored timeout. The
 environment is the worker environment plus the recorded overlay.
+Native UI isolation is worker-owned: a request cannot enable or disable
+it. The original request preserves submitted values; the receipt records
+any corrected overlay in `effective_env` and active suppression in
+`injected_env`.
 
 Submission returns JSON with the job id, queue directory, request path,
 output directory, and requested route. Receipts preserve requested route,

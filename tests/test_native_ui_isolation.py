@@ -60,3 +60,58 @@ def test_preflight_and_command_cannot_override_test_isolation(tmp_path, monkeypa
     admission.submit_prepared(queue, admission.prepare(queue, manifest))
     assert queue.run_one({})
     assert [(tmp_path / name).read_text() for name in ('preflight-isolation', 'job-isolation')] == ['1', '1']
+    import json
+    receipt = json.loads(next(queue.queue_dir.glob('done/*/receipt.json')).read_text())
+    assert receipt['effective_env'][flag] == '1'
+    assert receipt['injected_env'][flag] == '1'
+
+
+def test_manifest_cannot_claim_suppression_for_real_worker(tmp_path, monkeypatch):
+    import json
+    from gpu_queue.queue import GPUQueue
+    from gpu_queue.models import JobRequest
+
+    flag = performance_window.DISABLE_NATIVE_UI
+    monkeypatch.delenv(flag, raising=False)
+    queue = GPUQueue(tmp_path / 'queue')
+    req = JobRequest(job_type='command', input_path='', command_env={flag: '1'},
+                     command_argv=[sys.executable, '-c', f"import os; assert '{flag}' not in os.environ"])
+    queue.submit(req)
+    assert queue.run_one({})
+    job = queue.queue_dir / 'done' / req.job_id
+    assert json.loads((job / 'request.json').read_text())['command_env'][flag] == '1'
+    receipt = json.loads((job / 'receipt.json').read_text())
+    assert flag not in receipt['effective_env'] and flag not in receipt['injected_env']
+
+
+def test_web_witness_completion_stays_off_desktop(tmp_path, monkeypatch):
+    import json
+    from unittest.mock import Mock
+    from tests import native_attention_witness as witness
+    from tests.test_performance_completion import cpu_prompt
+
+    monkeypatch.delenv(performance_window.DISABLE_NATIVE_UI, raising=False)
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    loader = Mock(side_effect=AssertionError('attempt to load the native notification library'))
+    monkeypatch.setattr(performance_window, 'ctypes', Mock(CDLL=loader))
+    monkeypatch.setattr(sys, 'argv', ['witness', '--output', str(tmp_path), '--port', '0'])
+    monkeypatch.setattr(witness, 'signal', Mock())
+    monkeypatch.setattr(witness, 'ThreadingHTTPServer', Mock(return_value=Mock(server_port=0)))
+    original = performance_window.runner_command
+    monkeypatch.setattr(performance_window, "runner_command", original)
+
+    # Supply Start to the real runner and wait for its worker without a server or user.
+    def start(*a, **kw):
+        performance_window.runner_command = original
+        cpu_prompt(monkeypatch)
+        return Mock()
+
+    monkeypatch.setattr(witness, 'start', start)
+    def sync(*, target, args, daemon):
+        return Mock(start=lambda: target(*args), is_alive=lambda: False)
+    monkeypatch.setattr(witness, 'threading', Mock(Thread=sync))
+    witness.main()
+    job = next((tmp_path / 'queue' / 'done').iterdir())
+    notice = json.loads((job / 'performance-completion-notice.json').read_text())
+    loader.assert_not_called()
+    assert 'native UI disabled' in notice['error']

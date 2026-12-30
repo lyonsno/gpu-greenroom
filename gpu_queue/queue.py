@@ -3059,6 +3059,10 @@ class GPUQueue:
                 if ownership_unresolved
                 else self.queue_dir / dest_status / state.job_id
             )
+            effective_env = job_env
+            if job_env and performance_window.DISABLE_NATIVE_UI in job_env:
+                effective_env = dict(job_env)
+                performance_window.inherit_ui_isolation(effective_env)
             injected_env = {
                 key: run_env[key]
                 for key in (
@@ -3069,6 +3073,7 @@ class GPUQueue:
                     "GPU_GREENROOM_CONTEXT",
                     "GPU_GREENROOM_READY_FD",
                     "GPU_GREENROOM_RESUME_CHECKPOINT",
+                    performance_window.DISABLE_NATIVE_UI,
                 )
                 if key in run_env
             }
@@ -3097,12 +3102,12 @@ class GPUQueue:
                     and performance_report['status'] in {'waiting', 'confirmed', 'running'}
                     else performance_report.get('status') if performance_report else None),
                 "effective_cwd": job_cwd,
-                "effective_env": job_env,
+                "effective_env": effective_env,
                 "injected_env": injected_env,
                 "environment_inheritance": "worker-plus-overlay",
                 "managed_context": run_env.get('GPU_GREENROOM_CONTEXT'),
                 "managed_context_record": str(final_job_dir/'context.json') if request.cooperative_checkpoint else None,
-                "reserved_environment_policy": "managed context overwritten; legacy context/ready/resume removed",
+                "reserved_environment_policy": "managed context overwritten; legacy context/ready/resume removed; native UI isolation worker-owned",
                 "effective_defaults": job_defaults,
                 "effective_timeout": job_timeout,
                 "timeout_scope": "workload-after-operator-confirmation" if request.performance_window is not None else "command",

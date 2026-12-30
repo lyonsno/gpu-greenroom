@@ -6,6 +6,7 @@ The script writes its effective source/queue/server coordinates before serving.
 import argparse
 from http.server import ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -27,6 +28,8 @@ def main():
     parser.add_argument('--native',action='store_true')
     parser.add_argument('--auto-web-defer',action='store_true')
     args = parser.parse_args()
+    if not args.native:
+        os.environ[performance_window.DISABLE_NATIVE_UI] = '1'
     args.output.mkdir(parents=True,exist_ok=True)
     report_path = args.output/'witness.json'
     report = {'phase':'setup','source':str(Path(__file__).resolve().parents[1]),
@@ -116,7 +119,6 @@ def main():
             stop.set()
         if worker and worker.is_alive() and queue._owned_child and queue._owned_child.poll() is None:
             # Exact owned group only; this fixture never shares a job with the live queue.
-            import os
             os.killpg(queue._owned_child.pid,signal.SIGTERM)
             worker.join()
         if server:
