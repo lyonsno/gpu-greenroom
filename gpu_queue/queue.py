@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import admission, dispatch, performance_window
+from . import admission, dispatch, performance_admission, performance_window
 
 import ctypes
 import fcntl
@@ -747,6 +747,7 @@ class GPUQueue:
                 contention_class="panic",
                 escalate=True,
             )
+            retired = self._retire_paused_starts_locked()
             running_dir = self.queue_dir / "running"
             running_job_names: list[str] = []
             if running_dir.is_dir():
@@ -849,6 +850,7 @@ class GPUQueue:
             "triggered_at": time.time(),
         }
         self._write_json_atomic(receipt_path, report)
+        self._notify_paused_starts(retired)
         return report
 
     def request_cancel(self, **kwargs) -> dict:
@@ -1078,6 +1080,35 @@ class GPUQueue:
             "pause_state": state,
         }
 
+    def _retire_paused_starts_locked(self):
+        retired = []
+        try:
+            retired.extend(performance_admission.retire_starts_locked(self.queue_dir))
+        except (ValueError, OSError) as error:
+            # Pause and panic must remain effective. Resume retries before
+            # removing the marker and cannot reuse an unretired answer.
+            print(f'Performance confirmation withdrawal failed: {error}', file=sys.stderr)
+        return retired
+
+    def _notify_paused_starts(self, retired):
+        if not retired:
+            return
+        ids = ', '.join(item['job_id'] for item in retired)
+        report = {'action': 'pause-withdrawal', 'attempts': retired, 'requested_at': time.time(),
+                  'human_observation': 'unverified'}
+        try:
+            performance_window.native_notice(
+                'Greenroom: queue paused',
+                f'{ids} did not start. You no longer need to keep the machine quiet for this work. '
+                'It remains queued and will need a new confirmation.', 2)
+            report['status'] = 'submitted'
+        except Exception as error:
+            report.update(status='failed', error=str(error))
+        try:
+            self._write_json_atomic(self.control_receipts_dir / f'{time.time_ns()}-pause-withdrawal.json', report)
+        except OSError as error:
+            print(f'Performance withdrawal receipt failed: {error}', file=sys.stderr)
+
     def pause(
         self,
         *,
@@ -1088,12 +1119,15 @@ class GPUQueue:
     ) -> dict:
         """Linearize queued-to-running pause and return the native acknowledgement."""
         with self._coordination_lock():
-            return self._pause_locked(
+            ack = self._pause_locked(
                 owner=owner,
                 epoch=epoch,
                 contention_class=contention_class,
                 requested_at=requested_at,
             )
+            retired = self._retire_paused_starts_locked()
+        self._notify_paused_starts(retired)
+        return ack
 
     def resume(
         self,
@@ -1131,6 +1165,7 @@ class GPUQueue:
                 if isinstance(started_pause_at, (int, float))
                 else None
             )
+            retired = list(performance_admission.retire_starts_locked(self.queue_dir))
             self.pause_path.unlink()
             self._emit_event_locked(
                 "queue_resumed",
@@ -1143,7 +1178,7 @@ class GPUQueue:
                     "previous_contention_class": existing.get("contention_class"),
                 },
             )
-            return {
+            ack = {
                 "schema": PAUSE_ACK_SCHEMA,
                 "action": "resume",
                 "owner": owner,
@@ -1155,6 +1190,8 @@ class GPUQueue:
                 "paused_seconds": paused_seconds,
                 "previous_pause": existing,
             }
+        self._notify_paused_starts(retired)
+        return ack
 
     def is_paused(self) -> bool:
         return self.pause_path.exists()
@@ -2223,6 +2260,7 @@ class GPUQueue:
 
     def _fail_invalid_input_locked(self, error, worker):
         job_dir, request = error.path, error.request
+        offer = performance_admission.read_offer(job_dir) if request.performance_window else None
         state = JobState.from_json((job_dir / 'status.json').read_text())
         state.status = JobStatus.FAILED
         state.finished_at = time.time()
@@ -2236,7 +2274,10 @@ class GPUQueue:
             'execution_started': False, 'worker': worker,
             'requested_route': request.route_identity, 'finished_at': state.finished_at}
         dispatch.atomic_write(job_dir / 'receipt.json', receipt)
-        return self._move_job(job_dir, 'failed'), request, receipt
+        failed = self._move_job(job_dir, 'failed')
+        if offer and offer.get('decision', {}).get('action') == 'start':
+            return failed, request, receipt
+        return None
 
     def run_one(self, job_types: dict, *, claimant: dict | None = None) -> bool:
         """Pick and run the next pending job under flock.
@@ -2248,7 +2289,6 @@ class GPUQueue:
         Returns True if a job was run, False if queue was empty.
         """
         from .job_controls import recover as recover_operator_jobs
-        from . import performance_admission
         try:
             recover_operator_jobs(self)
         except (ValueError,KeyError,TypeError,OSError) as error:
@@ -2265,6 +2305,7 @@ class GPUQueue:
             return False
 
         performance_notice = None
+        retired = []
         confirmed_offer = None
         eligible_paths = None
         try:
@@ -2312,7 +2353,7 @@ class GPUQueue:
                     else:
                         job_dir = self._next_pending(dispatch_policy)
                 except admission.InvalidPendingInput as error:
-                    self._fail_invalid_input_locked(error, effective_claimant)
+                    performance_notice = self._fail_invalid_input_locked(error, effective_claimant)
                     return True
                 except (ValueError,KeyError,TypeError,OSError) as error:
                     dispatch.atomic_write(self.queue_dir/'dispatch-error.json',
@@ -2335,6 +2376,7 @@ class GPUQueue:
                             owner="gpu-greenroom:watchdog",
                             contention_class="disk_headroom_low",
                         )
+                        retired = self._retire_paused_starts_locked()
                         dispatch.atomic_write(
                             self.queue_dir / "dispatch-error.json",
                             {
@@ -2375,9 +2417,7 @@ class GPUQueue:
                 try:
                     admission.assert_pending(job_dir, request)
                 except admission.InvalidPendingInput as error:
-                    failure = self._fail_invalid_input_locked(error, effective_claimant)
-                    if confirmed_offer is not None:
-                        performance_notice = failure
+                    performance_notice = self._fail_invalid_input_locked(error, effective_claimant)
                     return True
 
                 # Pause creation shares this short-lived transition lock, so
@@ -3233,6 +3273,7 @@ class GPUQueue:
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
+            self._notify_paused_starts(retired)
             if performance_notice is not None:
                 try:
                     performance_window.notify_completion(*performance_notice)

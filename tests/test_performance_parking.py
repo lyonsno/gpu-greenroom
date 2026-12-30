@@ -423,6 +423,48 @@ def test_accepted_start_precedes_later_quick_external_claim(tmp_path):
     queue.release_lease(held['leaseId'], released_by='fixture', reason='fixture complete')
 
 
+def test_earlier_construction_cannot_displace_accepted_measurement(tmp_path):
+    queue = enabled(tmp_path, 'two-class')
+    queue.configure_dispatch({**POLICY, 'mode':'two-class', 'quick_routes':{'test/fast':'test'}}, owner='test')
+    delayed = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                         command_argv=[sys.executable, '-c', 'pass'],
+                         route_identity='test/fast', performance_window='Later publication')
+    first, path = submit(queue, tmp_path/'first', performance=True)
+    assert delayed.submitted_at < first.submitted_at
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+    queued = queue.submit(delayed)
+    assert queue.run_one({}) and (tmp_path/'first').exists()
+    assert not performance_admission.read_offer(queued)
+    receipt = json.loads((queue.queue_dir/'done'/first.job_id/'receipt.json').read_text())
+    assert receipt['performance_window']['attempt_id'] == offer['attempt_id']
+    assert not queue.run_one({})
+    assert visible_prompts(queue) == [delayed.job_id]
+
+
+def test_pause_releases_an_unclaimed_start_once_and_requires_new_answer(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    notice = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notice)
+    pause = queue.pause(owner='test')
+    assert queue.pause(owner='test')['idempotent']
+    assert not visible_prompts(queue)
+    notice.assert_called_once()
+    assert job.job_id in notice.call_args.args[1] and 'did not start' in notice.call_args.args[1]
+    queue.resume(owner='test', epoch=pause['epoch'])
+    assert not queue.run_one({}) and not (tmp_path/'measure').exists()
+    assert visible_prompts(queue) == [job.job_id]
+    assert performance_admission.read_offer(path)['attempt_id'] != offer['attempt_id']
+    with pytest.raises(ValueError, match='changed'):
+        performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+    notice.assert_called_once()
+
+
 def test_two_workers_keep_unanswered_and_accepted_attempt(tmp_path):
     queue = enabled(tmp_path)
     job, path = submit(queue, tmp_path/'measure', performance=True)
@@ -444,14 +486,21 @@ def test_two_workers_keep_unanswered_and_accepted_attempt(tmp_path):
     assert not queue.run_one({}) and not visible_prompts(queue)
 
 
+@pytest.mark.parametrize('loss', ['input', 'cwd', 'permission'])
 @pytest.mark.parametrize('stage', ['before_offer', 'before_start', 'after_start'])
-def test_prepared_measurement_loses_input(tmp_path, stage, monkeypatch):
+def test_prepared_measurement_loses_input(tmp_path, stage, loss, monkeypatch):
     notice = Mock()
     monkeypatch.setattr(performance_window, 'native_notice', notice)
     queue = enabled(tmp_path)
     script = tmp_path/'measure.py'
     script.write_text("raise AssertionError('must not execute')")
-    manifest = dict(command(tmp_path), argv=[sys.executable, str(script)], performance_window='test')
+    cwd = tmp_path/'work'
+    cwd.mkdir()
+    executable = tmp_path/'executable'
+    executable.write_text('#!/bin/sh\nexit 13\n')
+    executable.chmod(0o700)
+    argv = [str(executable)] if loss == 'permission' else [sys.executable, str(script)]
+    manifest = dict(command(tmp_path), cwd=str(cwd), argv=argv, performance_window='test')
     plan = admission.prepare(queue, manifest)
     pending = admission.submit_prepared(queue, plan)
     if stage != 'before_offer':
@@ -460,7 +509,12 @@ def test_prepared_measurement_loses_input(tmp_path, stage, monkeypatch):
         args = answer_args(performance_admission.read_offer(pending))
         if stage == 'after_start':
             performance_admission.answer(queue, **args, source='native')
-    script.rename(tmp_path/'moved.py')
+    if loss == 'permission':
+        executable.chmod(0o600)
+    elif loss == 'cwd':
+        cwd.rename(tmp_path/'moved')
+    else:
+        script.rename(tmp_path/'moved.py')
     if stage == 'before_start':
         with pytest.raises(ValueError, match='validated input'):
             performance_admission.answer(queue, **args, source='native')
@@ -482,7 +536,8 @@ def test_prepared_measurement_loses_input(tmp_path, stage, monkeypatch):
     assert queue.run_one({}) and (tmp_path/'ordinary').exists()
 
 
-def test_accepted_start_keeps_exact_input_despite_metadata_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize('before_start', [True,False])
+def test_accepted_start_keeps_exact_input_despite_metadata_change(tmp_path, monkeypatch, before_start):
     queue = enabled(tmp_path)
     script = tmp_path/'measure.py'
     script.write_text("print('measurement')")
@@ -494,13 +549,61 @@ def test_accepted_start_keeps_exact_input_despite_metadata_change(tmp_path, monk
         context.setattr(admission, 'file_binding', Mock(side_effect=AssertionError('rehashing during poll')))
         assert not queue.run_one({})
         assert visible_prompts(queue) == [pending.name]
-    performance_admission.answer(queue, **answer_args(offer), source='native')
+    if not before_start:
+        performance_admission.answer(queue, **answer_args(offer), source='native')
     identical = tmp_path/'identical.py'
     identical.write_bytes(script.read_bytes())
     identical.replace(script)
+    if before_start:
+        performance_admission.answer(queue, **answer_args(offer), source='native')
     assert queue.run_one({})
     receipt = json.loads((queue.queue_dir/'done'/pending.name/'receipt.json').read_text())
     assert receipt['performance_window']['attempt_id'] == offer['attempt_id']
+
+
+def test_edit_between_validation_and_offer_cannot_become_current_stamp(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    script = tmp_path/'measure.py'
+    script.write_text('pass')
+    pending = admission.submit_prepared(queue, admission.prepare(queue, dict(
+        command(tmp_path), argv=[sys.executable, str(script)], performance_window='test')))
+    original = admission.assert_current
+    def edit_after_check(*args):
+        original(*args)
+        script.write_text("raise AssertionError('changed')")
+    monkeypatch.setattr(admission, 'assert_current', edit_after_check)
+    queue.run_one({})
+    assert not visible_prompts(queue)
+    if pending.exists():
+        queue.run_one({})
+    assert queue.get_job(pending.name).failure_phase == 'validation-invalidated'
+
+
+@pytest.mark.parametrize('change', ['policy','issuer'])
+def test_invalidated_accepted_attempt_still_releases_operator(tmp_path, monkeypatch, change):
+    import fcntl
+    queue = enabled(tmp_path)
+    script = tmp_path/'measure.py'
+    script.write_text('pass')
+    pending = admission.submit_prepared(queue, admission.prepare(queue, dict(
+        command(tmp_path), argv=[sys.executable, str(script)], performance_window='test')))
+    assert not queue.run_one({})
+    performance_admission.answer(queue, **answer_args(performance_admission.read_offer(pending)), source='native')
+    if change == 'policy':
+        queue.configure_dispatch({**POLICY, 'mode':'two-class'}, owner='test')
+    else:
+        monkeypatch.setattr(GPUQueue, '_process_start_identity', staticmethod(lambda pid:'replacement'))
+    script.rename(tmp_path/'moved')
+    notices = []
+    def notice(title, text, level):
+        with queue._try_execution_lock(), queue.coordination_lock_path.open('a') as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            notices.append(text)
+    monkeypatch.setattr(performance_window, 'native_notice', notice)
+    assert queue.run_one({}) and not queue.run_one({})
+    assert len(notices) == 1 and pending.name in notices[0] and 'did not start' in notices[0]
+    receipt = json.loads((queue.queue_dir/'failed'/pending.name/'receipt.json').read_text())
+    assert receipt['execution_started'] is False
 
 
 def test_external_lease_can_pass_an_unanswered_offer(tmp_path):

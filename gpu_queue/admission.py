@@ -330,8 +330,17 @@ def input_stamp(path):
     report = path / 'validation.json'
     if not report.exists():
         return None
+    request, _ = dispatch.read_request(path / 'request.json')
+    cwd = Path(request['command_cwd'])
+    program = Path(request['command_argv'][0])
+    if not cwd.is_dir() or not os.access(cwd, os.X_OK):
+        raise ValueError(f'validated input directory is unavailable: {cwd}')
+    if not program.is_file() or not os.access(program, os.X_OK):
+        raise ValueError(f'validated input is not executable: {program}')
     bindings = json.loads(report.read_text())['bindings']
-    stamps = []
+    # Output writes in the same directory do not invalidate the command.
+    directory = cwd.stat()
+    stamps = [(directory.st_dev, directory.st_ino, directory.st_mode)]
     for item in [report, *(Path(entry['path']) for entry in bindings)]:
         s = item.stat()
         stamps.append((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
@@ -342,8 +351,14 @@ def assert_pending(path, request):
     report = path / 'validation.json'
     if CAPABILITY in request.required_worker_capabilities or report.exists():
         try:
+            before = input_stamp(path)
             assert_current(request, json.loads(report.read_text()))
-        except (OSError, ValueError, TypeError, KeyError) as error:
+            if before != input_stamp(path):
+                raise ValueError('validated input changed during verification')
+            return before
+        except OSError as error:
+            raise InvalidPendingInput(path, request, f'validated input unavailable: {error}') from error
+        except (ValueError, TypeError, KeyError, IndexError) as error:
             raise InvalidPendingInput(path, request, error) from error
 
 

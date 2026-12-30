@@ -105,6 +105,19 @@ def recover_cancellations_locked(queue):
             _cancel_locked(queue, path, offer)
 
 
+def retire_starts_locked(root):
+    """A queue pause ends unclaimed quiet windows, not the jobs themselves."""
+    for path in (root / 'pending').iterdir():
+        if not (path / OFFER).is_file():
+            continue
+        offer = read_offer(path)
+        if offer and offer.get('decision', {}).get('action') == 'start':
+            history = path / 'performance-offers'
+            history.mkdir(exist_ok=True)
+            (path / OFFER).rename(history / (offer['attempt_id'] + '.json'))
+            yield {'job_id': path.name, 'attempt_id': offer['attempt_id']}
+
+
 def _worker_blocker(path, offer):
     from .queue import GPUQueue
     worker = (offer or {}).get('worker')
@@ -128,7 +141,7 @@ def _worker_blocker(path, offer):
     try:
         if admission.input_stamp(path) != offer.get('input_stamp'):
             return 'Waiting for worker input validation'
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         return 'Waiting for worker input validation'
     return None
 
@@ -165,7 +178,13 @@ def plan(root, config, *, prepare=None):
     if measurements:
         from .job_controls import order
         fifo = sorted(measurements, key=lambda p: (measurements[p][0]['submitted_at'], p))
-        path = order(root, fifo, config)[0]
+        # submitted_at can predate publication. Look across all eligible jobs
+        # for a committed Start before using timestamps to pick a new offer.
+        binding = _binding(root, config)
+        starts = [(decision['decided_at'], p) for p, (_, _, item) in measurements.items()
+                  if item and (decision := item.get('decision', {})).get('action') == 'start'
+                  and decision['admission'] == binding and not _worker_blocker(p, item)]
+        path = min(starts)[1] if starts else order(root, fifo, config)[0]
         request, digest, offer = measurements[path]
         decision = offer.get('decision', {}) if offer else {}
         job = JobRequest.from_json(json.dumps(request))
@@ -176,7 +195,7 @@ def plan(root, config, *, prepare=None):
         # itself can report changed capabilities or headroom requirements.
         if usable and worker and worker['pid'] == issuer['pid'] and worker != issuer:
             usable = False
-        if (decision.get('action') == 'start' and decision['admission'] == _binding(root, config)
+        if (decision.get('action') == 'start' and decision['admission'] == binding
                 and usable):
             if worker and worker.get('blocked'):
                 return [], None
@@ -193,8 +212,15 @@ def plan(root, config, *, prepare=None):
                         if worker != issuer or decision:
                             offer = _offer(path, digest, offer, worker)
                     else:
-                        admission.assert_pending(path, job)
-                        offer = _offer(path, digest, offer, worker, admission.input_stamp(path))
+                        stamp = admission.assert_pending(path, job)
+                        # A content-identical replacement needs verification,
+                        # not a new question for the operator.
+                        if (offer and not decision and worker == issuer
+                                and offer.get('input_stamp') != stamp):
+                            offer = {**offer, 'input_stamp': stamp}
+                            dispatch.atomic_write(path / OFFER, offer)
+                        else:
+                            offer = _offer(path, digest, offer, worker, stamp)
                 if offer and not _worker_blocker(path, offer):
                     actionable = path
     ordinary = dispatch.pending_order(root, config, eligible=choices)
@@ -275,7 +301,10 @@ def answer(queue, *, job_id, request_digest, attempt_id, request_id, action, sou
                 raise ValueError('GPU busy with another job. The measurement is still queued.')
             if queue.is_paused() or queue._external_execution_blocked_locked():
                 raise ValueError('Measurement is not next: queue paused or external holder')
-            admission.assert_pending(pending, JobRequest.from_json((pending / 'request.json').read_text()))
+            stamp = admission.assert_pending(pending, JobRequest.from_json((pending / 'request.json').read_text()))
+            if stamp != offer.get('input_stamp'):
+                offer = {**offer, 'input_stamp': stamp}
+                dispatch.atomic_write(pending / OFFER, offer)
             if blocker := _worker_blocker(pending, offer):
                 raise ValueError('Measurement not next: ' + blocker)
             _, actionable = plan(root, config)
