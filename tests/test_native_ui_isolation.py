@@ -115,3 +115,20 @@ def test_web_witness_completion_stays_off_desktop(tmp_path, monkeypatch):
     notice = json.loads((job / 'performance-completion-notice.json').read_text())
     loader.assert_not_called()
     assert 'native UI disabled' in notice['error']
+
+
+def test_suppressed_interactive_native_witness_refuses_in_primary_report(tmp_path):
+    import json
+    probe = """
+from unittest.mock import Mock
+from tests import native_attention_witness as witness
+witness.performance_window.ctypes = Mock(CDLL=Mock(side_effect=AssertionError('UI escape')))
+witness.ThreadingHTTPServer = Mock(return_value=Mock(server_port=0))
+witness.main()
+"""
+    result = subprocess.run([sys.executable, '-c', probe, '--output', str(tmp_path),
+                             '--port', '0', '--native'], text=True, capture_output=True)
+    report = json.loads((tmp_path / 'witness.json').read_text())
+    assert result.returncode != 0 and report['phase'] == 'failed'
+    assert report['native_requested'] is True and report['native'] is False
+    assert 'native UI disabled' in report['error'] and not (tmp_path / 'queue').exists()

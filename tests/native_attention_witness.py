@@ -33,7 +33,8 @@ def main():
     args.output.mkdir(parents=True,exist_ok=True)
     report_path = args.output/'witness.json'
     report = {'phase':'setup','source':str(Path(__file__).resolve().parents[1]),
-              'queue_dir':str((args.output/'queue').resolve()),'native':args.native,
+              'queue_dir':str((args.output/'queue').resolve()),'native_requested':args.native,
+              'native':args.native and os.environ.get(performance_window.DISABLE_NATIVE_UI) != '1',
               'claims':'Isolated CPU control path, not production queue or GPU performance'}
     server = None
     stop = None
@@ -42,6 +43,8 @@ def main():
     try:
         report['source_revision'] = subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
         report['source_diff'] = subprocess.check_output(['git','diff'],text=True)
+        if args.native and not report['native'] and not args.auto_web_defer:
+            raise RuntimeError('Greenroom native UI disabled for this process; cannot exercise --native')
         queue = GPUQueue(args.output/'queue')
         request = JobRequest(job_type='command',input_path='',agent_id='handy-handy-man',
             command_argv=[sys.executable,'-c','import time;time.sleep(.5);print("isolated CPU command completed")'],
