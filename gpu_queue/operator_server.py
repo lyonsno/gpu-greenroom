@@ -98,10 +98,10 @@ function renderAttention(){
   const offered=items.find(i=>i.decision_protocol==='parked.v1'&&i.web_action);
   if(offered)host.dataset.offer=offered.attempt_id;
   const displaced=fresh&&queueAvailable&&!offered&&host.dataset.offer
-    &&last?.jobs.some(j=>j.status==='pending'&&j.performance_offer?.status==='waiting'
+    &&last?.jobs.some(j=>j.status==='pending'&&['queued','waiting'].includes(j.performance_offer?.status)
       &&j.performance_offer.attempt_id===host.dataset.offer);
   host.hidden=fresh&&items.length===0&&!displaced;
-  host.innerHTML='<h2>'+(!fresh?'Operator attention unavailable or stale':'Needs you · '+items.filter(i=>i.status==='waiting').length)+'</h2>'+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
+  host.innerHTML='<h2>'+(!fresh?'Operator attention unavailable or stale':displaced&&!items.length?'No action needed':'Needs you · '+items.filter(i=>i.status==='waiting').length)+'</h2>'+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
     const job=last?.jobs.find(j=>j.job_id===item.job_id),p=job?.performance_window;
     const parked=item.decision_protocol==='parked.v1';
     const usable=!disabled&&item.web_action&&(parked
