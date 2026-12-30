@@ -44,7 +44,7 @@ dialog{width:480px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);o
 </style>
 </head>
 <body><header><h1>GPU Greenroom</h1><div class="state"><span id="dot" class="dot"></span><span id="queueState">loading</span></div><div class="spacer"></div><button id="pause" title="Pause queue" class="icon">Ⅱ</button><button id="resume" title="Resume queue" class="icon">▶</button><button id="refresh" title="Refresh" class="icon">↻</button></header>
-<main><div id="pauseMeta" class="meta" hidden></div><div id="lease" class="meta" hidden></div><div class="queue-columns"><section id="automaticQueue" class="queue-column" aria-labelledby="automaticHeading"><div class="column-heading"><h2 id="automaticHeading">Automatic work</h2><span id="automaticCount" class="meta"></span></div><div class="toolbar" id="filters"></div><div id="jobs"></div><div id="empty" class="empty" hidden>No jobs in this view.</div></section><div id="operatorQueue" class="queue-column"><section id="smokeRequests" aria-labelledby="smokeHeading"><div class="column-heading smoke-heading"><h2 id="smokeHeading">Operator smokes</h2><button id="refreshSmoke" type="button" class="icon" title="Refresh operator smokes">↻</button><span id="smokeStatus" class="meta" aria-live="polite">Loading</span></div><div id="smokeRequestList"><div class="empty">Loading requests…</div></div></section></div><section id="quickQueue" class="queue-column" aria-labelledby="quickHeading" hidden><div class="column-heading"><h2 id="quickHeading">Quick work</h2><span id="quickCount" class="meta"></span></div><div id="quickJobs"></div></section></div></main><div id="error" class="error"></div>
+<main><div id="pauseMeta" class="meta" hidden></div><button id="releaseEmergency" hidden>Clear emergency stop and resume</button><div id="lease" class="meta" hidden></div><div class="queue-columns"><section id="automaticQueue" class="queue-column" aria-labelledby="automaticHeading"><div class="column-heading"><h2 id="automaticHeading">Automatic work</h2><span id="automaticCount" class="meta"></span></div><div class="toolbar" id="filters"></div><div id="jobs"></div><div id="empty" class="empty" hidden>No jobs in this view.</div></section><div id="operatorQueue" class="queue-column"><section id="smokeRequests" aria-labelledby="smokeHeading"><div class="column-heading smoke-heading"><h2 id="smokeHeading">Operator smokes</h2><button id="refreshSmoke" type="button" class="icon" title="Refresh operator smokes">↻</button><span id="smokeStatus" class="meta" aria-live="polite">Loading</span></div><div id="smokeRequestList"><div class="empty">Loading requests…</div></div></section></div><section id="quickQueue" class="queue-column" aria-labelledby="quickHeading" hidden><div class="column-heading"><h2 id="quickHeading">Quick work</h2><span id="quickCount" class="meta"></span></div><div id="quickJobs"></div></section></div></main><div id="error" class="error"></div>
 <script>
 const hash=new URLSearchParams(location.hash.slice(1)),bootstrap=globalThis.__GREENROOM_BOOTSTRAP_TOKEN__||'';if(bootstrap){sessionStorage.setItem('greenroom-token',bootstrap)}else if(hash.get('token')){sessionStorage.setItem('greenroom-token',hash.get('token'));history.replaceState(null,'',location.pathname)}const token=sessionStorage.getItem('greenroom-token')||'';let filter='active',last=null;const statuses=['active','recoverable','all','pending','running','done','failed','cancelled'];
 const smokeDrafts=new Map(),smokeParticipation=new Map(),smokeRuns=new Map(),smokeRunVersions=new Map(),smokeRunLoads=new Set(),smokeRunOpen=new Set(),smokeAudio=new Map(),smokeAudioBindings=new Map(),smokeSubmitting=new Set(),smokeAccepted=new Set();let smokeLoadGeneration=0,smokeHasLoaded=false,smokeRefreshUnavailable=false,smokeArrivalHandled=false,smokeFilter='active',lastSmoke=null;
@@ -77,7 +77,7 @@ function smokeReply(item){
   return `<form class="smokeReply" data-id="${esc(id)}">${ended?`<fieldset><legend>Did you get to try this session?</legend><label><input type="radio" name="participation" value="tried" ${choice==='tried'?'checked':''} required> I tried it</label><label><input type="radio" name="participation" value="not-tried" ${choice==='not-tried'?'checked':''} required> I didn't get to try it</label></fieldset>`:''}<label for="reply-${esc(id)}">${ended?'What happened?':'Your response'}</label><textarea class="smoke-response" id="reply-${esc(id)}" ${choice==='not-tried'?'':'required'}></textarea><div class="smoke-actions"><button type="submit">Send response</button></div></form>`;
 }
 function auth(){return {'Authorization':'Bearer '+token,'Content-Type':'application/json'}}async function request(path,options={}){const r=await fetch(path,options);if(r.status===401&&globalThis.__GREENROOM_LOCAL_OPERATOR__){if(!sessionStorage.getItem('greenroom-auth-reload')){sessionStorage.setItem('greenroom-auth-reload','1');location.reload();return new Promise(()=>{})}}else if(r.ok){sessionStorage.removeItem('greenroom-auth-reload')}return r}function err(e){const n=document.querySelector('#error');n.textContent=e;n.style.display='block';setTimeout(()=>n.style.display='none',6000)}function elapsed(j){const end=j.finished_at||Date.now()/1000,start=j.started_at||j.submitted_at;if(!start)return '—';const s=Math.max(0,end-start);if(s<60)return Math.round(s)+'s';if(s<3600)return Math.floor(s/60)+'m '+Math.round(s%60)+'s';return Math.floor(s/3600)+'h '+Math.floor((s%3600)/60)+'m'}function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-let busy=false,draggedJob=null,queueAvailable=false;
+let busy=false,draggedJob=null,queueAvailable=false,releasePending=null;
 // Freshness belongs to the successful read, never to a redraw of cached data.
 const pollMs=5000,staleMs=3*pollMs,freshness={queue:{},smoke:{}};
 let attention=null,attentionError=null,attentionLoading=false;const attentionDelays=new Map();
@@ -85,6 +85,7 @@ let jobArrivalHandled=false;
 function focusJobTarget(){if(jobArrivalHandled||!location.hash.startsWith('#job-'))return;const n=document.getElementById(location.hash.slice(1));if(n){n.scrollIntoView({block:'start'});jobArrivalHandled=true}}
 function bindAttentionLinks(){document.addEventListener('click',async event=>{const link=event.target.closest('a[href]');if(!link)return;const url=new URL(link.href);if(url.origin===location.origin&&url.hash.startsWith('#job-')){event.preventDefault();history.replaceState(null,'',url.pathname+url.search+url.hash);jobArrivalHandled=false;filter='active';await load();focusJobTarget()}})}
 function attentionFresh(){return attention&&!attentionError&&Date.now()<Date.parse(attention.valid_until)}
+let attentionMarkup=null;
 function renderAttention(){
   let host=document.querySelector('#operatorAttention');if(!host){host=document.createElement('section');host.id='operatorAttention';host.setAttribute('aria-label','Operator attention');document.querySelector('main').prepend(host)}
   const focusDelay=host.contains(document.activeElement)?document.activeElement.dataset.delay:null;
@@ -101,7 +102,7 @@ function renderAttention(){
     &&last?.jobs.some(j=>j.status==='pending'&&['queued','waiting'].includes(j.performance_offer?.status)
       &&j.performance_offer.attempt_id===host.dataset.offer);
   host.hidden=fresh&&items.length===0&&!displaced;
-  host.innerHTML='<h2>'+(!fresh?'Operator attention unavailable or stale':displaced&&!items.length?'No action needed':'Needs you · '+items.filter(i=>i.status==='waiting').length)+'</h2>'+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
+  const markup='<h2>'+(!fresh?'Operator attention unavailable or stale':displaced&&!items.length?'No action needed':'Needs you · '+items.filter(i=>i.status==='waiting').length)+'</h2>'+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
     const job=last?.jobs.find(j=>j.job_id===item.job_id),p=job?.performance_window;
     const parked=item.decision_protocol==='parked.v1';
     const usable=!disabled&&item.web_action&&(parked
@@ -110,6 +111,8 @@ function renderAttention(){
     const controls=item.kind==='performance-confirmation'?(item.web_action?`<p>${parked?'Keep using Chrome while you decide. Stop competing GPU activity just before Start. If this offer disappears before you answer, keep working.':'Quit Chrome or stop competing GPU activity before confirming this measurement.'}</p><div class="attention-actions"><button data-performance="start" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>▶ Start measurement</button><label>Remind in <input type="number" min="0.01" step="any" value="${esc(attentionDelays.get(item.id)||5)}" data-delay="${esc(item.id)}" aria-label="Reminder minutes"> minutes</label><button data-performance="defer" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Remind me later</button><button data-performance="cancel" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Cancel run</button></div>`:'<p class="meta">This running attempt predates shared web decisions. Answer its native prompt; an updated worker is required for web response.</p>'):item.kind==='runtime-overrun'?`<p class="meta">Owner message: ${esc(item.owner_delivery)}${item.owner_report?' · Owner reports: '+esc(item.owner_report.note):''}</p><div class="attention-actions">${item.status==='waiting'?`<button data-watch="${esc(item.id)}" ${disabled?'disabled':''}>Keep watching · dismiss popup</button>`:'<span class="meta">Watching; job remains running</span>'}${job?.pause_control?.supported?`<button data-attention-pause="${esc(item.job_id)}" ${disabled?'disabled':''}>Ⅱ Request safe pause</button>`:'<span class="meta">Pause unsupported; see job controls to contact owner</span>'}</div>`:'';
     return `<article id="attention-${esc(item.id)}"><strong>${esc(item.title)}</strong>${item.agent_id?'<div class="meta">'+esc(document.body.dataset.identityLabel||'Agent')+': '+esc(item.agent_id)+' · '+esc(item.job_id)+'</div>':''}<p>${esc(item.summary||'')}</p>${controls}<div class="attention-actions"><a href="${esc(item.target_url)}">${item.kind==='smoke'?'Open request':'View job and controls'}</a></div></article>`;
   }).join('');
+  if(markup===attentionMarkup)return;
+  host.innerHTML=markup;attentionMarkup=markup;
   host.querySelectorAll('[data-delay]').forEach(n=>n.oninput=()=>attentionDelays.set(n.dataset.delay,n.value));
   host.querySelectorAll('[data-performance]').forEach(n=>n.onclick=()=>answerPerformance(n.dataset.job,n.dataset.performance));
   host.querySelectorAll('[data-watch]').forEach(n=>n.onclick=async()=>{try{await post('/api/attention-acknowledge',{item_id:n.dataset.watch});await loadAttention()}catch(e){err(e.message)}});
@@ -167,7 +170,7 @@ function updateFreshness(){
   if(!queueAvailable){
     document.querySelector('#queueState').textContent=freshness.queue.error?'State unavailable':last?'Queue state stale':'Waiting for queue state';
     document.querySelector('#dot').className='dot paused';
-    document.querySelectorAll('#pause,#resume,.job-actions button,.job-actions input,.dispatchClass,#confirmCancel,#requeueConfirm,#reviewLease,#confirmLeaseRecovery').forEach(n=>n.disabled=true);
+    document.querySelectorAll('#pause,#resume,#releaseEmergency,.job-actions button,.job-actions input,.dispatchClass,#confirmCancel,#requeueConfirm,#reviewLease,#confirmLeaseRecovery').forEach(n=>n.disabled=true);
     document.querySelectorAll('.job-item').forEach(n=>n.draggable=false);
   }
   if(!readFresh('smoke')){smokeRefreshUnavailable=true;document.querySelectorAll('#smokeRequestList button').forEach(n=>n.disabled=true)}
@@ -277,6 +280,8 @@ function askLeaseRecovery(blocker){
 }
 function render(s){
   last=s;
+  // Reconcile an older attention response on the same paint as the queue.
+  if(attention)renderAttention();
   if(draggedJob)return;
   const external=s.execution_admission?.state==='external_lease',unknown=s.execution_admission?.state==='unknown';
   const state=unknown?'Dispatch blocked; lease state unknown':external?'External workload blocks starts'+(s.paused?' · Queue paused':''):s.admission_state==='paused_running'?'Paused; work still running':s.paused?'Paused; no queued job running':'Queue starts enabled';
@@ -284,9 +289,24 @@ function render(s){
   if(s.dispatch?.error)document.querySelector('#queueState').textContent+=' · Dispatch blocked: '+s.dispatch.error;
   document.querySelector('#dot').className='dot'+(s.paused||external||unknown||!queueAvailable?' paused':'');
   document.querySelector('#pause').disabled=busy||!queueAvailable||s.paused;
-  document.querySelector('#resume').disabled=busy||!queueAvailable||!s.paused||(s.admission_control&&!s.pause_state?.epoch);
-  const pm=document.querySelector('#pauseMeta'),p=s.pause_state;
-  pm.hidden=false;pm.textContent=`Observed: ${new Date(s.observed_at*1000).toLocaleString()}`+(p?` · Pause owner: ${p.owner||'not recorded'} · epoch ${p.epoch||'not recorded'}`:'');
+  const pm=document.querySelector('#pauseMeta'),p=s.pause_state,emergency=p?.contention_class==='panic';
+  const resume=document.querySelector('#resume'),release=document.querySelector('#releaseEmergency');
+  const stopKey=JSON.stringify(p),current=()=>queueAvailable&&!busy&&s.paused&&stopKey===JSON.stringify(last?.pause_state);
+  resume.disabled=busy||!queueAvailable||!s.paused||(s.admission_control&&!p?.epoch);
+  if(!emergency||resume.disabled||releasePending!==stopKey)releasePending=null;
+  release.hidden=!releasePending;
+  release.disabled=resume.disabled;
+  const clear=()=>post('/api/resume',{requested_by:'operator-console',epoch:p?.epoch,expected_pause:p}).catch(e=>err(e.message));
+  resume.onclick=()=>{
+    if(!current()||resume.disabled)return;
+    if(!emergency)return clear();
+    releasePending=stopKey;release.hidden=false;
+  };
+  release.onclick=()=>{if(emergency&&current()&&releasePending===stopKey)return clear()};
+  const escalation=emergency?`Emergency stop · ${new Date((p.escalated_at??p.effective_at)*1000).toLocaleString()} · `:'';
+  pm.hidden=false;pm.textContent=escalation+`Observed: ${new Date(s.observed_at*1000).toLocaleString()}`+(p?` · Pause owner: ${p.owner||'not recorded'} · epoch ${p.epoch||'not recorded'}`:'');
+  pm.className=emergency?'meta failed':'meta';
+  if(emergency&&queueAvailable)document.querySelector('#queueState').textContent='Emergency stop · '+state;
   if(s.paused&&!p?.epoch)pm.textContent+=' · Legacy pause: epoch not recorded.'+(s.admission_control?' Verify pause ownership and recover through the native queue CLI; browser resume cannot bind this marker.':'');
   renderLease(s);
   document.querySelector('#filters').innerHTML=statuses.map(x=>`<button class="filter ${s.view===x?'active':''}" data-filter="${x}">${x==='recoverable'?'Restore cancelled':x}</button>`).join('');
@@ -449,7 +469,7 @@ function askCancel(id,force=false){
 }
 async function confirmCancel(){const selection=cancelSelection;if(!selection)return;document.querySelector('#cancelDialog').close();try{await post('/api/job-cancel',selection)}catch(e){err(e.message)}}
 async function act(kind,id){askCancel(id,kind==='kill')}
-document.querySelector('#pause').onclick=()=>post('/api/pause',{requested_by:'operator-console'}).catch(e=>err(e.message));document.querySelector('#resume').onclick=()=>post('/api/resume',{requested_by:'operator-console',epoch:last?.pause_state?.epoch,expected_pause:last?.pause_state}).catch(e=>err(e.message));document.querySelector('#refresh').onclick=()=>{load();loadAttention()};document.querySelector('#refreshSmoke').onclick=loadSmoke;bindDropTargets();bindAttentionLinks();initFreshness();updateFreshness();renderAttention();load();loadSmoke();loadAttention();setInterval(()=>{if(liveQueueView()&&!queueLoading)load();if(!smokeLoading)loadSmoke();loadAttention()},pollMs);setInterval(()=>{updateFreshness();renderAttention()},1000);document.addEventListener('visibilitychange',()=>{updateFreshness();renderAttention();if(!document.hidden){load();loadSmoke();loadAttention()}});
+document.querySelector('#pause').onclick=()=>post('/api/pause',{requested_by:'operator-console'}).catch(e=>err(e.message));document.querySelector('#refresh').onclick=()=>{load();loadAttention()};document.querySelector('#refreshSmoke').onclick=loadSmoke;bindDropTargets();bindAttentionLinks();initFreshness();updateFreshness();renderAttention();load();loadSmoke();loadAttention();setInterval(()=>{if(liveQueueView()&&!queueLoading)load();if(!smokeLoading)loadSmoke();loadAttention()},pollMs);setInterval(()=>{updateFreshness();renderAttention()},1000);document.addEventListener('visibilitychange',()=>{updateFreshness();renderAttention();if(!document.hidden){load();loadSmoke();loadAttention()}});
 </script></body></html>"""
 
 

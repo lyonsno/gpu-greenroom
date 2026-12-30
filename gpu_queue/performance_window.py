@@ -436,7 +436,11 @@ class _CancelledBeforeLaunch(Exception):
     pass
 
 
-def _spawn(spec, argv, **options):
+class _LaunchInvalidated(ValueError):
+    pass
+
+
+def _spawn(spec, argv, *, validated_stamp=None, **options):
     """Commit each queued spawn under the same authority as Cancel and Panic."""
     if 'started_at' not in spec:  # Standalone, not a worker invocation.
         return subprocess.Popen(argv, **options)
@@ -460,6 +464,18 @@ def _spawn(spec, argv, **options):
         if ((queue._read_control_termination(job) or {}).get('action') == 'panic'
                 or (queue._read_pause_state_locked() or {}).get('contention_class') == 'panic'):
             raise _CancelledBeforeLaunch('Emergency stop before measurement launch')
+        if spec.get('confirmed_offer') is not None:
+            # Hash before waiting, then verify the same files and command are
+            # still present under launch authority. This isn't a filesystem lock.
+            from gpu_queue import admission
+            try:
+                binding = spec['confirmed_offer']['launch']
+                admission.check_launch(job, binding)
+                if (admission.directory_identity('.') != binding.get('directory_identity')
+                        or admission.input_stamp(job) != validated_stamp):
+                    raise ValueError('validated input changed while waiting for launch')
+            except (OSError, ValueError, TypeError, KeyError, IndexError) as error:
+                raise _LaunchInvalidated(str(error)) from error
         return subprocess.Popen(argv, **options)
 
 
@@ -523,19 +539,18 @@ def run(spec, *, prompt=None):
             from gpu_queue import admission
             from gpu_queue.models import JobRequest
             admission.assert_current(JobRequest.from_json(json.dumps(spec['request'])), spec['validation'])
+        validated_stamp = None
         if offer is not None:
             from gpu_queue import admission
             binding = offer['launch']
 
             def validate_target():
                 from gpu_queue.models import JobRequest
-                admission.assert_pending(path.parent, JobRequest.from_json((path.parent/'request.json').read_text()))
-                admission.check_launch(path.parent, binding)
-                if admission.directory_identity('.') != binding.get('directory_identity'):
-                    raise ValueError('confirmed working directory changed before launch')
+                request = JobRequest.from_json((path.parent/'request.json').read_text())
                 admission.check_program(spec['argv'], binding)
+                return admission.assert_pending(path.parent, request)
 
-            validate_target()
+            validated_stamp = validate_target()
             if 'probe_executable' in binding:
                 from gpu_queue.queue import GPUQueue
                 probe = spec['runtime_probe']
@@ -545,7 +560,8 @@ def run(spec, *, prompt=None):
                 atomic_write(path, report)
                 # The caller's timeout applies to each command independently.
                 # An unlimited probe remains stoppable via the owned group.
-                result = _spawn(spec, probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                result = _spawn(spec, probe, validated_stamp=validated_stamp,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
                     stdout, stderr = result.communicate(timeout=spec['timeout'])
                 except subprocess.TimeoutExpired:
@@ -561,7 +577,7 @@ def run(spec, *, prompt=None):
                     atomic_write(path, report)
                     return result.returncode if result.returncode > 0 else 128 - result.returncode
                 report['phase'] = 'validation-invalidated'
-                validate_target()
+                validated_stamp = validate_target()
                 os.makedirs(spec['output_dir'], exist_ok=True)
         report.update(phase='launch')
         atomic_write(path, report)
@@ -569,7 +585,7 @@ def run(spec, *, prompt=None):
         ready = os.environ.get('GPU_GREENROOM_READY_FD')
         options = {'pass_fds': (int(ready),)} if ready is not None else {}
         started = time.monotonic()
-        child = _spawn(spec, spec['argv'], **options)
+        child = _spawn(spec, spec['argv'], validated_stamp=validated_stamp, **options)
         report.update(status='running', phase='execution', workload_started=True,
                       workload_pid=child.pid, workload_started_at=time.time())
         atomic_write(path, report)
@@ -592,6 +608,8 @@ def run(spec, *, prompt=None):
         atomic_write(path, report)
         return 125
     except Exception as error:
+        if isinstance(error, _LaunchInvalidated):
+            report['phase'] = 'validation-invalidated'
         report.update(status='failed', error=str(error), finished_at=time.time())
         if 'confirmed_at' not in report:
             report['operator_wait_seconds'] = report['finished_at'] - report['requested_at']

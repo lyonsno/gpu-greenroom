@@ -453,6 +453,12 @@ def input_stamp(path):
     producer = request.get('params', {}).get(producer_checkpoints.PARAM)
     if not request.get('performance_window') or producer is None:
         return prepared
+    # Stored paths may be the original targets of links. Check that the
+    # submitted spelling and the manifest still point at those targets.
+    paths = producer_checkpoints.declared_paths(
+        request.get('repo_root'), request.get('command_argv'), request.get('command_cwd'))
+    if not paths or tuple(map(str, paths)) != (producer['declaration']['path'], producer['entrypoint']['path']):
+        raise ValueError('producer checkpoint binding does not name this command')
     stamps = [prepared]
     for key in ('declaration', 'entrypoint'):
         info = Path(producer[key]['path']).stat()

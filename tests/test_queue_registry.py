@@ -257,6 +257,31 @@ def test_class_pause_records_owner_epoch_and_per_queue_acknowledgements(tmp_path
     assert queue_b.pause_state()["owner"] == "handy-handy-man"
 
 
+@pytest.mark.parametrize('caller', ['registry', 'cli', 'explicit'])
+def test_resume_must_observe_emergency_escalation(tmp_path, caller):
+    registry = QueueRegistry(tmp_path / "queues.json")
+    queue = GPUQueue(tmp_path / 'queue')
+    registry.register(name='test', queue_dir=queue.queue_dir, contention_class='gpu')
+    registry.pause('gpu', owner='test', epoch='first')
+    queue.panic(owner='test')
+    panic = queue.pause_state()
+    cli = ['--queue-dir', queue.queue_dir, 'resume', '--epoch', 'first']
+    if caller == 'registry':
+        with pytest.raises(QueueControlError) as err:
+            registry.resume('gpu', owner='test', epoch='first')
+        assert 'panic' in str(err.value.report)
+    elif caller == 'cli':
+        result = run_cli(*cli)
+        assert result.returncode == 2 and 'panic' in json.loads(result.stderr)['error_message']
+    else:
+        result = run_cli(*cli, '--expected-pause', json.dumps(panic))
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)['previous_pause'] == panic
+        assert not queue.is_paused()
+        return
+    assert queue.pause_state() == panic
+
+
 def test_resume_rejects_wrong_epoch_and_recovers_after_registry_restart(tmp_path):
     registry_path = tmp_path / "queues.json"
     registry = QueueRegistry(registry_path)

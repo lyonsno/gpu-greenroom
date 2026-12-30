@@ -58,7 +58,7 @@ def transition(queue: GPUQueue, *, action: str, request_id: str, owner: str, epo
             if previous.get('phase') != 'completed':
                 raise RuntimeError(f'incomplete control transition: inspect {receipt_path}')
             return previous['result']
-        before = (queue._resume_target_locked(epoch, expected_pause, console=True)
+        before = (queue._resume_target_locked(epoch, expected_pause)
                   if action == 'resume' else queue._read_pause_state_locked())
         effective_epoch = before.get('epoch') if before else (uuid.uuid4().hex if action == 'pause' else epoch)
         result = {

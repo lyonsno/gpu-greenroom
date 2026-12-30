@@ -1154,12 +1154,16 @@ class GPUQueue:
         self._notify_withdrawn_starts(retired)
         return ack
 
-    def _resume_target_locked(self, epoch, expected_pause, *, console=False):
+    def _resume_target_locked(self, epoch, expected_pause):
         """Compare the observed hold at release, not just its escalation-stable epoch."""
         existing = self._read_pause_state_locked()
         observed_epoch = (existing or {}).get('epoch')
-        if (expected_pause is not None and existing != expected_pause) or (
-                console and expected_pause is None and (existing or {}).get('contention_class') == 'panic'):
+        if expected_pause is None and (existing or {}).get('contention_class') == 'panic':
+            raise PauseStateError(
+                "panic requires explicit release in the monitor or resume --expected-pause with the observed record",
+                expected_epoch=epoch, observed_epoch=observed_epoch,
+            )
+        if expected_pause is not None and existing != expected_pause:
             raise PauseStateError(
                 "pause record changed; refresh before resuming",
                 expected_epoch=epoch, observed_epoch=observed_epoch,
@@ -1282,9 +1286,11 @@ class GPUQueue:
                 # Normal starts-only pauses permit direct use. An installer
                 # must let the worker take gpu.lock for startup recovery
                 # without admitting a lease before the coordinated resume.
-                if (self._read_pause_state_locked() or {}).get("contention_class") == "dispatch-maintenance":
+                hold = (self._read_pause_state_locked() or {}).get("contention_class")
+                if hold in ("dispatch-maintenance", "panic"):
                     if raise_on_blocked:
-                        raise RuntimeError("dispatch maintenance blocks external lease claim")
+                        reason = "panic" if hold == "panic" else "dispatch maintenance"
+                        raise RuntimeError(f"{reason} blocks external lease claim")
                     return None
                 if any((self.queue_dir / "running").iterdir()):
                     if raise_on_blocked:

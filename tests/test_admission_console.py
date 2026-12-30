@@ -11,14 +11,9 @@ from gpu_queue.operator_server import make_handler, queue_snapshot
 from gpu_queue.queue import GPUQueue
 
 
-def test_shared_page_preserves_actions_and_explains_legacy_pause():
+def _render_console(actions):
     from gpu_queue.operator_server import PAGE
     script = PAGE.split('<script>', 1)[1].split('</script>', 1)[0]
-    fixture = {'paused': True, 'pause_state': None, 'admission_control': True,
-               'observed_at': 100, 'jobs': [
-                   {'job_id': 'pending', 'status': 'pending', 'consistent': True},
-                   {'job_id': 'running', 'status': 'running', 'consistent': True},
-               ]}
     harness = '''const vm=require('node:vm'); const nodes={};
 const context={URLSearchParams, location:{hash:'',pathname:'/'},history:{replaceState(){}},
 sessionStorage:{getItem(){return ''}},fetch(){return new Promise(()=>{})},setInterval(){},setTimeout(){},
@@ -26,10 +21,83 @@ document:{body:{dataset:{}},createElement(){return {}},addEventListener(){},quer
 vm.createContext(context);
 '''
     harness += 'vm.runInContext('+json.dumps(script)+',context);\n'
-    harness += 'vm.runInContext('+json.dumps("readStamp('queue',Date.now()/1000);render("+json.dumps(fixture)+')')+',context);\n'
+    harness += 'vm.runInContext('+json.dumps(actions)+',context);\n'
     harness += "console.log(JSON.stringify(nodes));"
     result = subprocess.run(['node', '-e', harness], capture_output=True, text=True, check=True)
-    nodes = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize('receipted', [False, True])
+def test_page_observes_panic_before_releasing_it(tmp_path, receipted):
+    queue = GPUQueue(tmp_path)
+    def state():
+        return {**queue_snapshot(queue.queue_dir, 'active', read_only=True), 'admission_control':receipted}
+
+    queue.pause(owner='operator', contention_class='manual')
+    ordinary = state()
+    queue.panic(owner='operator')
+    emergency = state()
+    queue.panic(owner='operator')
+    latest = state()
+    result = _render_console('const [first,panic,latest]='+json.dumps([ordinary, emergency, latest])+""";
+readStamp('queue', Date.now()/1000); queueAvailable=true;
+const meta=document.querySelector('#pauseMeta'), play=document.querySelector('#resume');
+const release=document.querySelector('#releaseEmergency');
+const sent=meta.sent=[];post=async(path,body)=>{sent.push(body.expected_pause)};
+render(first);const previous=play.onclick;
+render(panic);
+meta.warning=meta.textContent;
+previous();
+play.onclick();meta.requested=!release.hidden;
+render(latest);meta.changed=!!release.hidden;
+play.onclick();
+if(release.onclick)release.onclick();
+""")
+    meta = result['#pauseMeta']
+    assert 'Emergency stop' in meta['warning']
+    assert meta['requested'] and meta['changed']
+    assert meta['sent'] == [latest['pause_state']]
+
+
+def test_pause_hides_measurement_on_queue_refresh_before_attention_refresh(tmp_path):
+    from gpu_queue.operator_attention import snapshot
+    from tests.test_performance_parking import enabled, submit
+    queue = enabled(tmp_path)
+    job, _ = submit(queue, tmp_path/'measurement', performance=True)
+    assert not queue.run_one({})
+    before = queue_snapshot(queue.queue_dir, 'active', read_only=True)
+    notice = snapshot(queue.queue_dir, before, 'http://127.0.0.1:8765/')
+    queue.pause(owner='operator-console')
+    paused = queue_snapshot(queue.queue_dir, 'active', read_only=True)
+    assert paused['jobs'][0]['performance_offer']['status'] == 'queued'
+    result = _render_console("""
+readStamp('queue', Date.now()/1000); queueAvailable=true;
+attention=NOTICE;
+const first=BEFORE;
+render({...first, job_control:true}); renderAttention();
+""".replace('NOTICE', json.dumps(notice)).replace('BEFORE', json.dumps(before)) + """
+const card=document.querySelector('#operatorAttention');
+card.previous=card.innerHTML;
+Object.defineProperty(card,'innerHTML',{get(){return this.current??this.previous},set(v){
+  this.writes=(this.writes||0)+1;this.current=v;
+},enumerable:true});
+render({...first, job_control:true});
+render({...PAUSED, job_control:true});
+""".replace('PAUSED', json.dumps(paused)))
+    card = result['#operatorAttention']
+    assert job.job_id in card['previous'] and 'data-performance="start"' in card['previous']
+    assert 'data-performance="start"' not in card['innerHTML']
+    assert 'No action needed' in card['innerHTML']
+    assert card['writes'] == 1  # A repeated observation must not replace an in-progress click.
+
+
+def test_shared_page_preserves_actions_and_explains_legacy_pause():
+    fixture = {'paused': True, 'pause_state': None, 'admission_control': True,
+               'observed_at': 100, 'jobs': [
+                   {'job_id': 'pending', 'status': 'pending', 'consistent': True},
+                   {'job_id': 'running', 'status': 'running', 'consistent': True},
+               ]}
+    nodes = _render_console("readStamp('queue',Date.now()/1000);render("+json.dumps(fixture)+")")
     assert 'pending' in nodes['#jobs']['innerHTML'] and 'running' in nodes['#jobs']['innerHTML']
     assert "act('" not in nodes['#jobs']['innerHTML']
     assert 'native queue CLI' in nodes['#pauseMeta']['textContent']

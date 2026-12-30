@@ -515,7 +515,8 @@ def cmd_panic(args):
 def cmd_resume(args):
     queue = get_queue(args)
     try:
-        acknowledgement = queue.resume(owner=args.owner, epoch=args.epoch)
+        acknowledgement = queue.resume(owner=args.owner, epoch=args.epoch,
+                                       expected_pause=getattr(args, "expected_pause", None))
     except PauseStateError as error:
         report = {
             "schema": "gpu-greenroom.pause-control-failure.v1",
@@ -1081,6 +1082,8 @@ def main():
     p_resume = sub.add_parser("resume", help="Resume a paused queue")
     p_resume.add_argument("--owner", default="local-cli")
     p_resume.add_argument("--epoch")
+    p_resume.add_argument("--expected-pause", type=json.loads, metavar="JSON",
+                          help="Observed pause_state JSON object; required to release a panic")
     p_resume.set_defaults(func=cmd_resume)
 
     # recover

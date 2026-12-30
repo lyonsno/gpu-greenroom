@@ -105,7 +105,12 @@ For the startup handoff use a pause with contention class
 `dispatch-maintenance`: it excludes direct lease acquisition by upgraded
 clients even after the execution lock is released for worker recovery.
 Verify the recovered services before resuming that exact pause. Ordinary
-pauses still permit direct leases.
+pauses still permit direct leases. Panic blocks direct leases, including
+after escalation of an ordinary or maintenance pause. It can keep the
+same epoch. Inspect the stop in the monitor and explicitly release it
+there, or use single-queue `resume --expected-pause` with the complete
+observed `pause_state` JSON object. An epoch alone (including aggregate
+resume) cannot release a panic.
 Do not enable this arrangement with unaccounted or mixed-version callers.
 
 The native dialog and authenticated console show one question, bound to
@@ -213,7 +218,7 @@ gpu-greenroom submit-command --manifest /path/to/gpu-greenroom.command.json
 gpu-greenroom worker [--poll SECONDS]  # runs jobs sequentially, reloads job_types.json every poll
 gpu-greenroom pause --owner NAME --epoch ID     # finishes the current job, then waits
 gpu-greenroom panic [--owner NAME] [--reason TEXT] [--kill-unmanaged-webgpu] # pause immediately + SIGKILL running child group
-gpu-greenroom resume --owner NAME --epoch ID    # epoch must match the observed pause
+gpu-greenroom resume --owner NAME --epoch ID [--expected-pause JSON]  # use the observed pause record for panic
 gpu-greenroom recover                  # move running jobs whose worker PID is gone to failed/
 gpu-greenroom doctor --json            # executable discovery, imports, queue writes, dispatch availability
 gpu-greenroom telemetry [--since-hours HOURS] [--json] # retained queue observations, not measured scheduling savings

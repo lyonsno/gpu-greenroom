@@ -35,7 +35,7 @@ def checkpoint_owner(request):
     return owner
 
 
-def discover(repo_root, argv, cwd):
+def declared_paths(repo_root, argv, cwd):
     if not repo_root or not argv or not cwd:
         return None
     root = Path(repo_root).resolve()
@@ -63,6 +63,14 @@ def discover(repo_root, argv, cwd):
         raise ValueError("producer checkpoint entrypoint escapes its source root")
     if script not in [p.resolve() for p in declared]:
         return None
+    return manifest, script
+
+
+def discover(repo_root, argv, cwd):
+    paths = declared_paths(repo_root, argv, cwd)
+    if paths is None:
+        return None
+    manifest, script = paths
     return {"schema": "gpu-greenroom.producer-checkpoint-binding.v1",
             "declaration": admission.file_binding(manifest),
             "entrypoint": admission.file_binding(script)}

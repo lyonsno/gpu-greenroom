@@ -1380,7 +1380,17 @@ def test_maintenance_admission_survives_execution_lock_release(tmp_path):
         pause = queue.pause(owner='test', contention_class='dispatch-maintenance')
         assert claim() is None
     assert queue.is_paused() and claim() is None
-    queue.resume(epoch=pause['epoch'], owner='test')
+    queue.panic(owner='operator')
+    assert claim() is None
+    with performance_admission.release_fence(queue.queue_dir):
+        from gpu_queue.queue import PauseStateError
+        with pytest.raises(PauseStateError):
+            queue.resume(owner='test', expected_pause=pause['pause_state'])
+        assert claim() is None
+    assert claim() is None
+    queue.panic(owner='second')
+    assert claim() is None
+    queue.resume(epoch=pause['epoch'], owner='second', expected_pause=queue.pause_state())
     ordinary = queue.pause(owner='test')
     lease = claim()
     assert lease is not None
@@ -1502,6 +1512,81 @@ def test_producer_owns_measurement_input_through_dispatch(tmp_path, monkeypatch,
         assert not (failed/performance_admission.OFFER).exists()
 
 
+@pytest.mark.parametrize('stage', ['retarget', 'unchanged', 'launch-script', 'launch-declaration'])
+def test_declared_path_survives_offer_and_final_lock_wait(tmp_path, monkeypatch, stage):
+    queue = enabled(tmp_path)
+    notices = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notices)
+    script = tmp_path/'initial.py'
+    script.write_text('from pathlib import Path; Path("ran").write_text("initial")')
+    link = tmp_path/'run.py'
+    link.symlink_to(script)
+    declaration = tmp_path/'.gpu-greenroom-producer.json'
+    declaration.write_text(json.dumps({'schema':'gpu-greenroom.producer-checkpoints.v1',
+                                       'entrypoints':['run.py']}))
+    req = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                     repo_root=str(tmp_path), command_argv=[sys.executable, 'run.py'],
+                     performance_window='Producer binding')
+    path = queue.submit(req)
+    next_job, _ = submit(queue, tmp_path/'second', performance=True)
+    assert not queue.run_one({}) and visible_prompts(queue) == [req.job_id]
+    offer = performance_admission.read_offer(path)
+    if stage == 'retarget':
+        other = tmp_path/'other.py'
+        other.write_text(script.read_text())
+        (tmp_path/'new').symlink_to(other)
+        (tmp_path/'new').replace(link)
+        assert visible_prompts(queue) == []
+        assert queue.run_one({})
+        with pytest.raises((ValueError, FileNotFoundError)):
+            performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+        receipt = json.loads((queue.queue_dir/'failed'/req.job_id/'receipt.json').read_text())
+        assert receipt['failure_phase'] == 'validation-invalidated' and not receipt['execution_started']
+        assert not (tmp_path/'ran').exists() and not notices.called
+    else:
+        performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+        if stage.startswith('launch-'):
+            # Edit only after the last coordination wait, before returning the
+            # real lock to the runner. No effect on earlier dispatch checks.
+            runner = performance_window.runner_command
+            def inject(*args, **kwargs):
+                launch = runner(*args, **kwargs)
+                wrapper = """
+import json, sys
+from contextlib import contextmanager
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from gpu_queue.queue import GPUQueue
+from gpu_queue.performance_window import run
+spec = json.loads(Path(sys.argv[1]).read_text())
+lock = GPUQueue._coordination_lock
+@contextmanager
+def edit(queue):
+    with lock(queue):
+        if json.loads(Path(spec['receipt_path']).read_text())['phase'] == 'launch':
+            src = Path(sys.argv[3])
+            src.write_text(src.read_text() + '\\n# changed')
+            Path('edited').touch()
+        yield
+GPUQueue._coordination_lock = edit
+sys.exit(run(spec))
+"""
+                from pathlib import Path
+                return [launch[0], '-c', wrapper, launch[-1], str(Path(launch[1]).parent.parent),
+                        str(script if stage == 'launch-script' else declaration)]
+            monkeypatch.setattr(performance_window, 'runner_command', inject)
+        assert queue.run_one({})
+        if stage == 'unchanged':
+            assert (tmp_path/'ran').read_text() == 'initial'
+        else:
+            assert (tmp_path/'edited').exists()
+            assert not (tmp_path/'ran').exists()
+            report = json.loads((queue.queue_dir/'failed'/req.job_id/'performance-window.json').read_text())
+            assert report['phase'] == 'validation-invalidated' and not report['workload_started']
+        assert notices.call_count == 1
+    assert not queue.run_one({}) and visible_prompts(queue) == [next_job.job_id]
+
+
 def test_maintenance_release_loses_authority_on_panic(tmp_path):
     # Escalation keeps this epoch for the running job and watchers.
     from gpu_queue.queue import PauseStateError
@@ -1514,7 +1599,10 @@ def test_maintenance_release_loses_authority_on_panic(tmp_path):
             queue.resume(owner='installer', epoch=pause['epoch'], expected_pause=pause['pause_state'])
     panic = queue.pause_state()
     assert panic['contention_class'] == 'panic' and panic['owner'] == 'operator'
-    assert not queue.resume(owner='operator', epoch=panic['epoch'])['effective_paused']
+    for fields in ({'epoch':pause['epoch']}, {}):
+        with pytest.raises(PauseStateError, match='panic'):
+            queue.resume(owner='installer', **fields)
+    assert not queue.resume(owner='operator', epoch=panic['epoch'], expected_pause=panic)['effective_paused']
 
 
 @pytest.mark.parametrize('receipted', [False, True])
@@ -1527,7 +1615,6 @@ def test_monitor_resume_applies_only_to_the_displayed_pause(tmp_path, receipted)
                            admission_control=receipted, job_control=True, local_operator=True)
     api = ThreadingHTTPServer(('127.0.0.1', 0), handler)
     thread = threading.Thread(target=api.serve_forever, daemon=True)
-    thread.start()
     actions = iter(['stale','legacy','current','missing'])
     def release(**fields):
         payload = json.dumps({'requested_by':'operator-console', 'request_id':next(actions),
@@ -1536,6 +1623,7 @@ def test_monitor_resume_applies_only_to_the_displayed_pause(tmp_path, receipted)
                             headers={'Authorization':'Bearer secret','Content-Type':'application/json'})) as reply:
             return json.load(reply)
     try:
+        thread.start()
         for stale in ({'expected_pause':hold['pause_state']}, {}):
             with pytest.raises(HTTPError) as exc:
                 release(**stale)
@@ -1545,9 +1633,10 @@ def test_monitor_resume_applies_only_to_the_displayed_pause(tmp_path, receipted)
             release(expected_pause=panic)
         assert exc.value.code == 409
     finally:
-        api.shutdown()
+        if thread.ident is not None:
+            api.shutdown()
+            thread.join()
         api.server_close()
-        thread.join()
 
 
 def test_resolved_command_preserves_hint_and_rejects_substitution(tmp_path, monkeypatch):
@@ -1595,6 +1684,19 @@ def test_dismiss_is_local_to_this_notice_and_web_can_still_answer(tmp_path, monk
         threads[0].join(5)
         marker = queue.queue_dir/'operator-attention'/('performance-offer-'+offer['attempt_id']+'.notice.json')
         assert json.loads(marker.read_text())['dismissed_at'] >= offer['offered_at']
+        # A new monitor must see the dismissal without relying on in-memory state.
+        stop.set()
+        from gpu_queue import operator_attention
+        load_record = operator_attention.load
+        inspected = threading.Event()
+        def observe_marker(name, *args):
+            record = load_record(name, *args)
+            if name == marker and record.get('dismissed_at'):
+                inspected.set()
+            return record
+        monkeypatch.setattr(operator_attention, 'load', observe_marker)
+        stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+        assert inspected.wait(5)
         assert performance_admission.read_offer(path) == offer
         assert not queue.run_one({})
         assert visible_prompts(queue) == [job.job_id]
