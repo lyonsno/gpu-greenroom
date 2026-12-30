@@ -200,7 +200,8 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
             'If this offer disappears before you answer, keep working.\n\n'
             f"Job: {spec['job_id']}\nOwner: {spec.get('owner') or 'not recorded'}\n"
             f"Route: {spec['route']}\n{spec['reason']}\n\n"
-            'Other jobs can run until you start. Remind me later keeps your place.')
+            'Dismiss leaves this request in Greenroom for you to start or cancel. '
+            'Remind me later keeps your place and asks again. Other jobs can run meanwhile.')
         if error_message:
             message += '\n\n' + error_message
     if spec.get('attention_url'):
@@ -229,7 +230,7 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
         dictionary = keep(cf.CFDictionaryCreateMutable(None, 0, None, None))
         fields = (
                 ('AlertHeader', 'Greenroom: performance measurement'), ('AlertMessage', message),
-                ('DefaultButtonTitle', 'Cancel run'),
+                ('DefaultButtonTitle', 'Dismiss' if spec.get('parked') else 'Cancel run'),
                 ('AlternateButtonTitle', 'Start measurement'),
                 ('OtherButtonTitle', 'Remind me later'), ('TextFieldTitles', 'Remind me in (minutes)'),
                 ('TextFieldValues', '5'))
@@ -307,7 +308,7 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
             if not cf.CFStringGetCString(value, buffer, size, 0x08000100):
                 raise ValueError('Could not read reminder delay')
             return {'defer_minutes': buffer.value.decode('utf-8')}
-        if spec.get('parked') and response.value not in (0, 1):
+        if spec.get('parked') and response.value != 1:
             return None
         return response.value == 1
     finally:
@@ -431,6 +432,37 @@ def runner_command(job_dir, request, argv, timeout, *, confirmed_offer=None, run
     return [sys.executable, str(Path(__file__).resolve()), '--launch', str(path.resolve())]
 
 
+class _CancelledBeforeLaunch(Exception):
+    pass
+
+
+def _spawn(spec, argv, **options):
+    """Commit each queued spawn under the same authority as Cancel and Panic."""
+    if 'started_at' not in spec:  # Standalone, not a worker invocation.
+        return subprocess.Popen(argv, **options)
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from gpu_queue import cancellation
+    from gpu_queue.models import JobState, JobStatus
+    from gpu_queue.queue import GPUQueue
+
+    job = Path(spec['receipt_path']).parent
+    queue = GPUQueue(job.parent.parent)
+    with queue._coordination_lock():
+        state = JobState.from_json((job/'status.json').read_text())
+        if (job != queue.queue_dir/'running'/spec['job_id']
+                or state.status != JobStatus.RUNNING or state.child_pid != os.getpid()
+                or attempt_binding(job, spec['attempt_id'], job_id=spec['job_id']) != {
+                    'started_at': spec['started_at'], 'request_digest': spec['request_digest']}):
+            raise ValueError('performance runner no longer owns this launch')
+        if cancellation.read_request(job, state):
+            raise _CancelledBeforeLaunch('Cancelled before measurement launch')
+        if ((queue._read_control_termination(job) or {}).get('action') == 'panic'
+                or (queue._read_pause_state_locked() or {}).get('contention_class') == 'panic'):
+            raise _CancelledBeforeLaunch('Emergency stop before measurement launch')
+        return subprocess.Popen(argv, **options)
+
+
 def run(spec, *, prompt=None):
     spec = {**spec, 'attempt_id':spec.get('attempt_id') or uuid.uuid4().hex}
     path = Path(spec['receipt_path'])
@@ -496,6 +528,8 @@ def run(spec, *, prompt=None):
             binding = offer['launch']
 
             def validate_target():
+                from gpu_queue.models import JobRequest
+                admission.assert_pending(path.parent, JobRequest.from_json((path.parent/'request.json').read_text()))
                 admission.check_launch(path.parent, binding)
                 if admission.directory_identity('.') != binding.get('directory_identity'):
                     raise ValueError('confirmed working directory changed before launch')
@@ -511,10 +545,16 @@ def run(spec, *, prompt=None):
                 atomic_write(path, report)
                 # The caller's timeout applies to each command independently.
                 # An unlimited probe remains stoppable via the owned group.
-                result = subprocess.run(probe, capture_output=True, text=True, timeout=spec['timeout'])
+                result = _spawn(spec, probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    stdout, stderr = result.communicate(timeout=spec['timeout'])
+                except subprocess.TimeoutExpired:
+                    result.kill()
+                    result.wait()
+                    raise
                 report['runtime_identity'] = {
-                    'command':probe, 'exit_code':result.returncode, 'stdout':result.stdout,
-                    'stderr':result.stderr, 'executable':GPUQueue._file_artifact(Path(probe[0]))}
+                    'command':probe, 'exit_code':result.returncode, 'stdout':stdout,
+                    'stderr':stderr, 'executable':GPUQueue._file_artifact(Path(probe[0]))}
                 if result.returncode:
                     report.update(status='failed', error=f'runtime identity command exited with code {result.returncode}',
                                   finished_at=time.time(), exit_code=result.returncode)
@@ -529,7 +569,7 @@ def run(spec, *, prompt=None):
         ready = os.environ.get('GPU_GREENROOM_READY_FD')
         options = {'pass_fds': (int(ready),)} if ready is not None else {}
         started = time.monotonic()
-        child = subprocess.Popen(spec['argv'], **options)
+        child = _spawn(spec, spec['argv'], **options)
         report.update(status='running', phase='execution', workload_started=True,
                       workload_pid=child.pid, workload_started_at=time.time())
         atomic_write(path, report)
@@ -547,6 +587,10 @@ def run(spec, *, prompt=None):
             report['error'] = f'Command exited with code {code}'
         atomic_write(path, report)
         return code if code >= 0 else 128 - code
+    except _CancelledBeforeLaunch as error:
+        report.update(status='cancelled', phase='before-launch', error=str(error), finished_at=time.time())
+        atomic_write(path, report)
+        return 125
     except Exception as error:
         report.update(status='failed', error=str(error), finished_at=time.time())
         if 'confirmed_at' not in report:

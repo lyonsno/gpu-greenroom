@@ -404,6 +404,7 @@ def offer_projection(root, path, config, *, digest):
     if state == 'start' and _binding(root, config) != decision['admission']:
         state = 'reconfirming'
     return {'attempt_id': offer['attempt_id'], 'offered_at': offer['offered_at'],
+            'runtime_probe': 'probe_executable' in offer.get('launch', {}),
             'status': state, 'deferred_until': decision.get('deferred_until')}
 
 

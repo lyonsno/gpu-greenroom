@@ -549,7 +549,15 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
                                     or receipt.get('repo_root') != request.get('repo_root')):
                                 raise ValueError('Execution receipt conflicts with requested identity')
                             if request.get('job_type') == 'command' and receipt.get('child_pid') is not None:
-                                if (receipt.get('workload_argv') != request.get('command_argv')
+                                expected = request.get('command_argv')
+                                if request.get('performance_window') is not None:
+                                    offer = performance_admission.read_offer(job_dir, digest=digest)
+                                    if offer and (offer.get('decision') or {}).get('action') == 'start':
+                                        resolved = (offer.get('launch') or {}).get('executable')
+                                        if not resolved or not isinstance(expected, list) or not expected:
+                                            raise ValueError('Missing confirmed command identity')
+                                        expected = [resolved, *expected[1:]]
+                                if (receipt.get('workload_argv') != expected
                                         or receipt.get('effective_cwd') != request.get('command_cwd')):
                                     raise ValueError('Execution receipt conflicts with requested command')
                             hint_receipt = receipt

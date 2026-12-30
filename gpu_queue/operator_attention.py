@@ -144,7 +144,9 @@ def snapshot(root, state, monitor_url, *, now=None):
             if row.get('status') == 'pending' and offer.get('status') == 'waiting':
                 attempt = offer['attempt_id']
                 items.append({**base,'id':'performance-offer-'+attempt,'title':'Confirm performance window',
-                    'summary':row.get('performance_window_reason'), 'route':row.get('requested_route'),
+                    'summary':(row.get('performance_window_reason') or '') + (
+                        ' Start runs a runtime check before measurement.' if offer.get('runtime_probe') else ''),
+                    'route':row.get('requested_route'),
                     'kind':'performance-confirmation','status':'waiting','attempt_id':attempt,
                     'request_digest':row['request_digest'],'decision_protocol':'parked.v1',
                     'offered_at':offer['offered_at'],'web_action':True})
@@ -158,15 +160,21 @@ def snapshot(root, state, monitor_url, *, now=None):
                               'status':'waiting','attempt_id':perf.get('attempt_id'),
                               'web_action':perf.get('decision_protocol') == 'shared.v1'})
                 continue
-            if row.get('performance_window_reason') and (not perf or perf.get('status') != 'running'):
+            startup = (perf and perf.get('status') == 'confirmed'
+                       and perf.get('phase') == 'runtime_identity' and perf.get('workload_started') is False)
+            if not startup and row.get('performance_window_reason') and (not perf or perf.get('status') != 'running'):
                 continue
-            start = perf.get('workload_started_at') if perf else row.get('started_at')
+            start = perf.get('probe_started_at') if startup else (
+                perf.get('workload_started_at') if perf else row.get('started_at'))
             if not number(start) or now < start:
                 continue
-            expected = (row.get('runtime_hint') or {}).get('expected_seconds')
-            if not number(expected) or expected <= 0:
+            expected = None if startup else (row.get('runtime_hint') or {}).get('expected_seconds')
+            if not startup and (not number(expected) or expected <= 0):
                 continue
             key = attempt_key(row)
+            if startup:
+                # Acknowledging startup must not silence a later execution overrun.
+                key = hashlib.sha256(('startup:' + key).encode()).hexdigest()
             path = directory/(key+'.json')
             record = load(path,{})
             try:
@@ -181,11 +189,14 @@ def snapshot(root, state, monitor_url, *, now=None):
                 and report.get('job_id') == job_id and report.get('started_at') == row.get('started_at')
                 and number(report.get('reported_at')) and start <= report['reported_at'] <= now
                 and number(report.get('remaining_seconds')) and isinstance(report.get('note'),str))
-            deadline = start + max(expected*3,expected+120)
+            # The usual 120s reporting allowance, not a deadline to terminate.
+            deadline = start + (120 if startup else max(expected*3, expected+120))
             if valid_report:
                 deadline = max(deadline, report['reported_at']+report['remaining_seconds']+120)
             if now <= deadline:
                 continue
+            summary = (f'{now-start:.0f}s in startup; measurement has not started.' if startup else
+                       f'{now-start:.0f}s execution; {expected:g}s estimate. Progress unverified.')
             if not record:
                 event_id = hashlib.sha256(('runtime-overrun'+key).encode()).hexdigest()
                 record = {'schema':'gpu-greenroom.runtime-attention.v1',**base,'id':key,
@@ -197,8 +208,7 @@ def snapshot(root, state, monitor_url, *, now=None):
                 dispatch.atomic_write(event_path,{'schema':'gpu-greenroom.job-feedback.v1',
                     'event_id':record['event_id'],'job_id':job_id,'request_digest':row['request_digest'],
                     'target_diaulos':row.get('agent_id'),'kind':'runtime-overrun','status':'saved','created_at':now,
-                    'text':(f'Greenroom runtime check: {job_id} has exceeded its {expected:g}s producer estimate. '
-                            f'Execution has run {now-start:.0f}s, excluding performance confirmation wait. '
+                    'text':(f'Greenroom runtime check: {job_id}. {summary} Excludes performance confirmation wait. '
                             'Please inspect progress or failure, then report a revised remaining time with '
                             f'gpu-greenroom --queue-dir {shlex.quote(str(root))} attention-report --job-id {job_id} '
                             f'--request-digest {row["request_digest"]} --started-at {row["started_at"]} '
@@ -207,9 +217,10 @@ def snapshot(root, state, monitor_url, *, now=None):
             event = load(event_path,{})
             if now - record['first_detected_at'] < OWNER_GRACE_SECONDS:
                 continue
-            items.append({**base,'id':key,'title':'Job exceeded its estimate','kind':'runtime-overrun',
+            items.append({**base,'id':key,'kind':'runtime-overrun',
+                          'title':'Check measurement startup' if startup else 'Job exceeded its estimate',
                           'status':'watching' if record.get('acknowledged_at') else 'waiting',
-                          'summary':f'{now-start:.0f}s execution; {expected:g}s estimate. Progress unverified.',
+                          'summary':summary,
                           'owner_delivery':event.get('status','unavailable'),
                           'owner_report':report if valid_report else None})
     # Smoke request records remain their own action authority; links lead to those existing controls.
@@ -317,10 +328,13 @@ def start(root, monitor_url, *, notices=True):
                 reply = performance_window._native_prompt(spec, message, check_answer=settled)
                 # Programmatic dismissal can return False; an actual Start
                 # must get a result even when the offer has just disappeared.
-                if reply is None or withdrawn or (reply is not True and not current()):
+                if withdrawn or (reply is not True and not current()):
                     return
                 defer = isinstance(reply, dict) and 'defer_minutes' in reply
-                action = 'defer' if defer else 'start' if reply is True else 'cancel'
+                if not defer and reply is not True:
+                    dispatch.atomic_write(marker, {**load(marker), 'dismissed_at':time.time()})
+                    return
+                action = 'defer' if defer else 'start'
                 try:
                     performance_admission.answer(GPUQueue(root), job_id=item['job_id'],
                         request_digest=item['request_digest'], attempt_id=item['attempt_id'],

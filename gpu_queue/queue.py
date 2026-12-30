@@ -996,13 +996,16 @@ class GPUQueue:
                 )
             if escalate:
                 now_ts = time.time()
-                escalated_epoch = observed_epoch or uuid.uuid4().hex
+                # A panic supersedes the prior hold. A queued installer or a
+                # stale Resume button must not be able to release it.
+                escalated_epoch = uuid.uuid4().hex
                 state = {
                     **existing,
                     "schema": PAUSE_STATE_SCHEMA,
                     "status": "effective",
                     "owner": owner,
                     "epoch": escalated_epoch,
+                    "previous_epoch": observed_epoch,
                     "contention_class": contention_class or existing.get("contention_class"),
                     "queue_dir": str(self.queue_dir.resolve()),
                     "requested_at": existing.get("requested_at") or requested_at,
@@ -1159,10 +1162,17 @@ class GPUQueue:
         *,
         owner: str = "local",
         epoch: str | None = None,
+        expected_pause: dict | None = None,
     ) -> dict:
-        """Resume a paused queue, rejecting a stale explicit pause epoch."""
+        """Release a pause, optionally matching the exact hold acquired by automation."""
         with self._withdrawals_after_unlock() as retired, self._coordination_lock():
             existing = self._read_pause_state_locked()
+            if expected_pause is not None and existing != expected_pause:
+                raise PauseStateError(
+                    "pause record changed; refusing to release a different hold",
+                    expected_epoch=expected_pause.get('epoch'),
+                    observed_epoch=(existing or {}).get('epoch'),
+                )
             if existing is None:
                 return {
                     "schema": PAUSE_ACK_SCHEMA,

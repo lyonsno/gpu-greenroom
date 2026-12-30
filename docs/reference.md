@@ -125,7 +125,11 @@ GPU quietness.
 
 A registered runtime identity check is the first controlled command after
 Start, not a background check while you decide. The monitor distinguishes
-that check from measurement. Cancel covers both. A configured timeout applies
+that check from measurement. If startup is still waiting after two minutes,
+Greenroom records an advisory for the owner, even without a runtime hint.
+The normal escalation to the operator applies. Cancel covers both steps;
+an accepted cancellation prevents a subsequent measurement launch.
+A configured timeout applies
 to the check and to the measurement separately; neither has an implicit
 deadline. Failure of the check prevents measurement. External lease tickets
 are for polling clients, and cannot request worker measurements.
@@ -133,8 +137,10 @@ are for polling clients, and cannot request worker measurements.
 **Remind me later** retains the question's place without reserving execution.
 Later measurements wait behind the reminder, including Quick submissions.
 Explicit queue placement still applies.
-**Cancel run** records unstarted cancellation; it can be restored as a new
-queue entry by the normal console controls. Dismissal alone is not cancellation.
+**Dismiss** closes just the native prompt. The request stays in the console
+without repeating that notice. You can still start it, set a reminder, or use
+**Cancel run** in the console. Cancelled requests can be restored as new
+queue entries.
 Decisions and superseded offers are stored with the job, separately from the
 execution receipt. While production uses an earlier policy, behavior is as
 described below.

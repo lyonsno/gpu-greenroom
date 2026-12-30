@@ -447,6 +447,20 @@ class InvalidPendingInput(ValueError):
 
 def input_stamp(path):
     """Cheap invalidation hint only. Never authorizes a launch."""
+    from . import producer_checkpoints
+    prepared = _prepared_stamp(path)
+    request, _ = dispatch.read_request(path / 'request.json')
+    producer = request.get('params', {}).get(producer_checkpoints.PARAM)
+    if not request.get('performance_window') or producer is None:
+        return prepared
+    stamps = [prepared]
+    for key in ('declaration', 'entrypoint'):
+        info = Path(producer[key]['path']).stat()
+        stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return digest(stamps)
+
+
+def _prepared_stamp(path):
     report = path / 'validation.json'
     if not report.exists():
         return None
@@ -468,11 +482,18 @@ def input_stamp(path):
 
 
 def assert_pending(path, request):
+    from . import producer_checkpoints
     report = path / 'validation.json'
-    if CAPABILITY in request.required_worker_capabilities or report.exists():
+    prepared = CAPABILITY in request.required_worker_capabilities or report.exists()
+    producer = request.performance_window and producer_checkpoints.PARAM in request.params
+    if prepared or producer:
         try:
             before = input_stamp(path)
-            assert_current(request, json.loads(report.read_text()))
+            if producer:
+                producer_checkpoints.assert_current(request)
+                producer_checkpoints.typed_command_metadata(request)
+            if prepared:
+                assert_current(request, json.loads(report.read_text()))
             if before != input_stamp(path):
                 raise ValueError('validated input changed during verification')
             return before

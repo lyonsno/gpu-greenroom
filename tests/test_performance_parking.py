@@ -734,8 +734,8 @@ def test_monitor_native_prompt_observes_the_exact_shared_answer(tmp_path, monkey
         stop.set()
 
 
-@pytest.mark.parametrize('flags, reply', [(0, False), (1, True), (3, None), (9, None)])
-def test_parked_native_dialog_only_cancels_on_explicit_cancel(monkeypatch, flags, reply):
+@pytest.mark.parametrize('flags, reply', [(0, None), (1, True), (3, None), (9, None)])
+def test_parked_native_dismiss_is_not_a_job_decision(monkeypatch, flags, reply):
     cf = Mock()
     cf.CFStringCreateWithCString.return_value = 10
     def response(*args):
@@ -747,6 +747,8 @@ def test_parked_native_dialog_only_cancels_on_explicit_cancel(monkeypatch, flags
     monkeypatch.setattr(performance_window.ctypes.c_void_p, 'in_dll', lambda *_: Mock(value=100))
     spec = {'job_id': 'test', 'reason': 'measure', 'route': 'fixture', 'parked': True}
     assert performance_window._native_prompt(spec) is reply
+    labels = [call.args[1] for call in cf.CFStringCreateWithCString.call_args_list]
+    assert b'Dismiss' in labels and b'Cancel run' not in labels
 
 
 @pytest.mark.parametrize('deferred', [False, True])
@@ -1386,12 +1388,16 @@ def test_maintenance_admission_survives_execution_lock_release(tmp_path):
     queue.resume(epoch=ordinary['epoch'], owner='test')
 
 
-@pytest.mark.parametrize('result', ['ok', 'failed', 'deadline', 'cancel'])
+@pytest.mark.parametrize('result', ['ok', 'failed', 'deadline', 'cancel', 'cancel-release'])
 def test_runtime_probe_belongs_to_controlled_job(tmp_path, monkeypatch, result):
     from tests.test_cancellation import cancel, wait_until
     queue = enabled(tmp_path)
     notices = Mock()
     monkeypatch.setattr(performance_window, 'native_notice', notices)
+    if result == 'cancel-release':
+        # Force the real interval before the parent next polls cancellation.
+        from gpu_queue import cancellation
+        monkeypatch.setattr(cancellation, 'wait', lambda q, path, state, proc, timeout: proc.wait())
     probe = [sys.executable, '-c',
              'from pathlib import Path; import time; print("identity"); Path("checking").touch()\n'
              'while not Path("release").exists(): time.sleep(.02)\n'
@@ -1403,6 +1409,8 @@ def test_runtime_probe_belongs_to_controlled_job(tmp_path, monkeypatch, result):
     path = queue.submit(job)
     assert not queue.run_one(registry)
     assert not (tmp_path/'checking').exists()
+    prompt, = snapshot(queue.queue_dir, queue_snapshot(queue), 'http://127.0.0.1:8765/')['items']
+    assert 'runtime check before measurement' in prompt['summary']
     offer = performance_admission.read_offer(path)
     performance_admission.answer(queue, **answer_args(offer), source='native')
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1414,9 +1422,21 @@ def test_runtime_probe_belongs_to_controlled_job(tmp_path, monkeypatch, result):
             current = queue.queue_dir/'running'/job.job_id
             proof = performance_window.read_receipt(current/'performance-window.json', job)
             assert proof['phase'] == 'runtime_identity' and not proof['workload_started']
+            if result == 'ok':
+                from gpu_queue.operator_attention import OWNER_GRACE_SECONDS
+                def attention_after(seconds):
+                    return snapshot(queue.queue_dir, queue_snapshot(queue), 'http://127.0.0.1:8765/',
+                                    now=proof['probe_started_at'] + seconds)['items']
+                assert not attention_after(1)
+                assert not attention_after(121)
+                event, = (queue.queue_dir/'job-feedback').glob('*.json')
+                assert 'startup' in json.loads(event.read_text())['text']
+                item, = attention_after(122 + OWNER_GRACE_SECONDS)
+                assert item['kind'] == 'runtime-overrun' and 'startup' in item['summary']
+                assert 'measurement has not started' in item['summary']
             assert not (tmp_path/'ran').exists()
             assert not notices.called
-            if result == 'cancel':
+            if result in ('cancel', 'cancel-release'):
                 assert cancel(queue, job, status='running', started=state.started_at)['status'] == 'cancelling'
             if result in ('deadline', 'cancel'):
                 wait_until(worker.done)
@@ -1424,9 +1444,16 @@ def test_runtime_probe_belongs_to_controlled_job(tmp_path, monkeypatch, result):
             (tmp_path/'release').touch()
         assert worker.result()
     assert notices.call_count == 1
-    terminal = 'done' if result == 'ok' else 'cancelled' if result == 'cancel' else 'failed'
+    terminal = 'done' if result == 'ok' else 'cancelled' if result.startswith('cancel') else 'failed'
     receipt = json.loads((queue.queue_dir/terminal/job.job_id/'receipt.json').read_text())
     assert (tmp_path/'ran').exists() is (result == 'ok')
+    if result == 'cancel-release':
+        assert receipt['performance_window']['status'] == 'cancelled'
+        assert receipt['performance_window']['workload_started'] is False
+        assert receipt['failure_phase'] == 'operator_cancelled'
+        lock = queue._try_execution_lock()
+        assert lock is not None
+        lock.close()
     if result in ('ok', 'failed'):
         assert receipt['runtime_identity']['stdout'] == 'identity\n'
         assert receipt['runtime_identity']['exit_code'] == (0 if result == 'ok' else 7)
@@ -1434,3 +1461,129 @@ def test_runtime_probe_belongs_to_controlled_job(tmp_path, monkeypatch, result):
     if result in ('failed', 'deadline'):
         assert receipt['failure_phase'] == 'runtime_identity'
         assert receipt['performance_window']['workload_started'] is False
+
+
+@pytest.mark.parametrize('changed', ['declaration', 'entrypoint'])
+@pytest.mark.parametrize('stage', ['before-offer', 'before-start', 'after-start'])
+def test_producer_owns_measurement_input_through_dispatch(tmp_path, monkeypatch, stage, changed):
+    queue = enabled(tmp_path)
+    notices = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notices)
+    script = tmp_path/'run.py'
+    script.write_text('from pathlib import Path; Path("ran").touch()\n')
+    declaration = tmp_path/'.gpu-greenroom-producer.json'
+    declaration.write_text(json.dumps({'schema':'gpu-greenroom.producer-checkpoints.v1',
+                                       'entrypoints':['run.py']}))
+    req = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                     repo_root=str(tmp_path), command_argv=[sys.executable, 'run.py'],
+                     performance_window='Producer change')
+    path = queue.submit(req)
+    assert '_producer_checkpoint' in json.loads((path/'request.json').read_text())['params']
+    if stage != 'before-offer':
+        assert not queue.run_one({})
+        assert visible_prompts(queue) == [req.job_id]
+        offer = performance_admission.read_offer(path)
+        if stage == 'after-start':
+            performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+    source = declaration if changed == 'declaration' else script
+    source.write_text(source.read_text() + '\n')
+    if stage == 'before-start':
+        with pytest.raises(ValueError, match='producer checkpoint'):
+            performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+        assert visible_prompts(queue) == []
+    assert queue.run_one({})
+    failed = queue.queue_dir/'failed'/req.job_id
+    receipt = json.loads((failed/'receipt.json').read_text())
+    assert receipt['failure_phase'] == 'validation-invalidated'
+    assert receipt['execution_started'] is False and 'producer checkpoint' in receipt['error_message']
+    assert not (tmp_path/'ran').exists()
+    assert notices.call_count == int(stage == 'after-start')
+    if stage == 'before-offer':
+        assert not (failed/performance_admission.OFFER).exists()
+
+
+def test_maintenance_release_loses_authority_on_panic(tmp_path):
+    from gpu_queue.queue import PauseStateError
+    queue = enabled(tmp_path)
+    pause = queue.pause(owner='installer', contention_class='dispatch-maintenance')
+    assert queue.pause_state() == pause['pause_state']
+    with performance_admission.release_fence(queue.queue_dir):
+        queue.panic(owner='operator', kill_unmanaged_webgpu=False)
+        with pytest.raises(PauseStateError):
+            queue.resume(owner='installer', epoch=pause['epoch'])
+    panic = queue.pause_state()
+    assert panic['contention_class'] == 'panic' and panic['owner'] == 'operator'
+    assert not queue.resume(owner='operator', epoch=panic['epoch'])['effective_paused']
+
+
+def test_install_release_matches_full_pause_even_if_legacy_client_reuses_epoch(tmp_path):
+    from gpu_queue.queue import PauseStateError
+    queue = enabled(tmp_path)
+    hold = queue.pause(owner='installer', contention_class='dispatch-maintenance')
+    release = dict(owner='installer', epoch=hold['epoch'], expected_pause=hold['pause_state'])
+    queue.panic(owner='legacy-panic', kill_unmanaged_webgpu=False)
+    # The previous client retained the epoch on escalation.
+    legacy = {**queue.pause_state(), 'epoch':hold['epoch']}
+    queue._write_json_atomic(queue.pause_path, legacy)
+    with pytest.raises(PauseStateError, match='pause record changed'):
+        queue.resume(**release)
+    assert queue.pause_state() == legacy
+    assert queue.resume(owner='operator', epoch=legacy['epoch'], expected_pause=legacy)['previous_pause'] == legacy
+    with pytest.raises(PauseStateError, match='pause record changed'):
+        queue.resume(**release)
+
+
+def test_resolved_command_preserves_hint_and_rejects_substitution(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    req = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                     command_argv=['touch', 'ran'], runtime_hint={'expected_seconds':1},
+                     performance_window='Resolved command')
+    path = queue.submit(req)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    assert queue.run_one({}) and (tmp_path/'ran').exists()
+    row, = queue_snapshot(queue)['jobs']
+    assert not row.get('runtime_hint_error')
+    assert row['runtime_hint_comparison']['successful']
+    file = queue.queue_dir/'done'/req.job_id/'receipt.json'
+    receipt = json.loads(file.read_text())
+    assert receipt['workload_argv'] == [offer['launch']['executable'], 'ran']
+    for wrong in ([sys.executable, 'ran'], [offer['launch']['executable'], 'different']):
+        file.write_text(json.dumps({**receipt, 'workload_argv':wrong}))
+        row, = queue_snapshot(queue)['jobs']
+        assert 'conflicts' in row['runtime_hint_error']
+
+
+def test_dismiss_is_local_to_this_notice_and_web_can_still_answer(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measured', performance=True)
+    _, later = submit(queue, tmp_path/'second', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    shown = threading.Event()
+    threads = []
+
+    def dismiss(*args, **kwargs):
+        threads.append(threading.current_thread())
+        shown.set()
+        return None
+
+    monkeypatch.setattr(performance_window, '_native_prompt', dismiss)
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert shown.wait(5)
+        threads[0].join(5)
+        marker = queue.queue_dir/'operator-attention'/('performance-offer-'+offer['attempt_id']+'.notice.json')
+        assert json.loads(marker.read_text())['dismissed_at'] >= offer['offered_at']
+        assert performance_admission.read_offer(path) == offer
+        assert not queue.run_one({})
+        assert visible_prompts(queue) == [job.job_id]
+        assert performance_admission.read_offer(later) is None
+        performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+        assert queue.run_one({}) and (tmp_path/'measured').exists()
+        assert len(threads) == 1
+    finally:
+        stop.set()
