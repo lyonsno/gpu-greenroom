@@ -13,7 +13,7 @@ import time
 import uuid
 from urllib.parse import urlparse
 
-from . import dispatch, performance_admission, performance_window
+from . import dispatch, lease_controls, performance_admission, performance_window
 
 SCHEMA = 'gpu-greenroom.operator-attention.v1'
 FRESH_SECONDS = 15
@@ -268,13 +268,28 @@ def start(root, monitor_url, *, notices=True):
     def parked_popup(item):
         path = root/'pending'/item['job_id']
         marker = root/'operator-attention'/(item['id']+'.notice.json')
+        withdrawn = False
 
-        def settled():
+        def answered():
             if stop.is_set() or dispatch.policy(root)['schema'] != dispatch.PERFORMANCE_SCHEMA:
                 return True
             offer = performance_admission.read_offer(path)
             return (not offer or offer['attempt_id'] != item['attempt_id']
                     or offer['request_digest'] != item['request_digest'] or 'decision' in offer)
+
+        def settled():
+            nonlocal withdrawn
+            if withdrawn or answered():
+                return True
+            _, actionable = performance_admission.plan(root, dispatch.policy(root))
+            if actionable == path and performance_admission.can_prompt(
+                    root, running=any((root/'running').iterdir()), paused=(root/'paused').exists(),
+                    lease_blocker=lease_controls.observe(root)[1]):
+                return False
+            # CF returns False for a programmatic dismissal too. Latch withdrawal
+            # so an intervening release cannot turn it into an operator cancel.
+            withdrawn = True
+            return True
 
         spec = {'job_id':item['job_id'], 'owner':item.get('agent_id'),
                 'route':item.get('route') or 'Measurement', 'reason':item['summary'], 'parked':True}
@@ -282,7 +297,7 @@ def start(root, monitor_url, *, notices=True):
         try:
             while not settled():
                 reply = performance_window._native_prompt(spec, message, check_answer=settled)
-                if reply is None or settled():
+                if reply is None or withdrawn or answered():
                     return
                 defer = isinstance(reply, dict) and 'defer_minutes' in reply
                 action = 'defer' if defer else 'start' if reply is True else 'cancel'
@@ -296,14 +311,18 @@ def start(root, monitor_url, *, notices=True):
                     rejection = {'action':action, 'reason':message, 'at':time.time()}
                     dispatch.atomic_write(marker, {**load(marker), 'rejected_answer':rejection})
                     if not defer:
-                        if not settled():
+                        if not answered():
                             performance_window._native_prompt({**spec, 'admission_error':True}, message,
-                                                              check_answer=settled)
+                                                              check_answer=answered)
                         return
                     continue
                 return
         except Exception as error:
+            withdrawn = False
             dispatch.write_background_health(marker,{'error':str(error),'at':time.time()})
+        finally:
+            if withdrawn:
+                dispatch.atomic_write(marker, {**load(marker), 'withdrawn_at':time.time()})
     def work():
         parked_dialog = None
         while not stop.is_set():
@@ -333,7 +352,7 @@ def start(root, monitor_url, *, notices=True):
                         marker = root/'operator-attention'/(item['id']+'.notice.json')
                         with (marker.parent/'update.lock').open('a') as lock:
                             fcntl.flock(lock,fcntl.LOCK_EX)
-                            notify = not marker.exists()
+                            notify = not marker.exists() or 'withdrawn_at' in load(marker)
                             if notify:
                                 dispatch.atomic_write(marker,{'notice_attempted_at':time.time()})
                         if notify:

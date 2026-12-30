@@ -1,6 +1,8 @@
 import json
+import socket
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -129,6 +131,59 @@ def test_preexisting_duplicate_offers_do_not_authorize_a_second_prompt(tmp_path)
         performance_admission.answer(queue, **answer_args(legacy), source='native')
     assert 'decision' not in performance_admission.read_offer(second)
     assert 'decision' not in performance_admission.read_offer(first)
+
+
+def test_busy_worker_retracts_quiet_prompt_and_refuses_stale_start(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    opened, running, dismissed = (threading.Event() for _ in range(3))
+
+    def prompt(spec, message, *, check_answer):
+        opened.set()
+        if running.wait(5) and check_answer():
+            dismissed.set()
+        return None
+
+    monkeypatch.setattr(performance_window, '_native_prompt', prompt)
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert opened.wait(5)
+        with socket.socket() as server, ThreadPoolExecutor(max_workers=1) as pool:
+            server.bind(('127.0.0.1', 0))
+            server.listen()
+            server.settimeout(5)
+            child = ('import socket; s=socket.create_connection(' + repr(server.getsockname())
+                     + ',timeout=5); s.recv(1)')
+            queue.submit(JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+                                    command_argv=[sys.executable, '-c', child], route_identity='test/ordinary'))
+            worker = pool.submit(queue.run_one, {})
+            with server.accept()[0]:
+                submit(queue, tmp_path/'later', performance=True)
+                running.set()
+                assert not visible_prompts(queue)
+                with pytest.raises(ValueError, match='busy'):
+                    performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+                assert dismissed.wait(2)
+                assert 'decision' not in performance_admission.read_offer(path)
+            assert worker.result()
+        assert visible_prompts(queue) == [job.job_id]
+    finally:
+        running.set()
+        stop.set()
+
+
+def test_no_quiet_prompt_while_execution_lock_is_busy(tmp_path):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    with queue._try_execution_lock():
+        assert not visible_prompts(queue)
+        with pytest.raises(ValueError, match='execution owner'):
+            performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)),
+                                         source='native')
+    assert visible_prompts(queue) == [job.job_id]
 
 
 def test_lost_slot_records_actual_native_failure_without_reprompting(tmp_path, monkeypatch):

@@ -1,5 +1,6 @@
 """Pending performance offers. An answer is not execution ownership."""
 
+import fcntl
 import hashlib
 import json
 import math
@@ -134,6 +135,18 @@ def ordered(root, config, *, prepare=False):
     return plan(root, config, prepare=prepare)[0]
 
 
+def can_prompt(root, *, running, paused, lease_blocker):
+    """Read-only availability check. Only the worker claims execution."""
+    if running or paused or lease_blocker:
+        return False
+    try:
+        with (root / 'gpu.lock').open('rb') as probe:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+    except OSError:
+        return False
+
+
 def offer_projection(root, path, config, *, digest):
     offer = read_offer(path, digest=digest)
     if not offer:
@@ -181,24 +194,18 @@ def answer(queue, *, job_id, request_digest, attempt_id, request_id, action, sou
             raise ValueError('clock predates the current performance offer')
         decision = {'action': action, 'request_id': request_id, 'source': source, 'decided_at': now}
         if action == 'start':
-            running = list((root / 'running').iterdir())
-            if queue.is_paused() or len(running) > 1 or queue._external_execution_blocked_locked():
+            if any((root / 'running').iterdir()):
+                raise ValueError('GPU busy with another job. The measurement is still queued.')
+            if queue.is_paused() or queue._external_execution_blocked_locked():
                 raise ValueError('Measurement is not next: queue paused or external holder')
             _, actionable = plan(root, config)
             if actionable != pending:
                 raise ValueError('Measurement is not next: earlier work has priority. The measurement is still queued.')
             # Never block on flock while holding the short coordination lock.
-            if not running:
-                probe = queue._try_execution_lock()
-                if probe is None:
-                    raise ValueError('Measurement cannot start now; execution owner is not verified')
-                probe.close()
-            else:
-                active = JobState.from_json((running[0] / 'status.json').read_text())
-                claim = json.loads((root / 'dispatch-state.json').read_text())
-                if (active.status != JobStatus.RUNNING or active.job_id != running[0].name
-                        or claim.get('job_id') != active.job_id or claim.get('claimed_at') != active.started_at):
-                    raise ValueError('Current execution is not verified')
+            probe = queue._try_execution_lock()
+            if probe is None:
+                raise ValueError('Measurement cannot start now; execution owner is not verified')
+            probe.close()
             decision['admission'] = _binding(root, config)
         elif action == 'defer':
             decision.update(defer_seconds=seconds, deferred_until=now + seconds)

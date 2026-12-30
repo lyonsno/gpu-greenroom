@@ -88,7 +88,13 @@ function attentionFresh(){return attention&&!attentionError&&Date.now()<Date.par
 function renderAttention(){
   let host=document.querySelector('#operatorAttention');if(!host){host=document.createElement('section');host.id='operatorAttention';host.setAttribute('aria-label','Operator attention');document.querySelector('main').prepend(host)}
   const focusDelay=host.contains(document.activeElement)?document.activeElement.dataset.delay:null;
-  const items=attention?.items||[],fresh=attentionFresh(),disabled=!fresh||!queueAvailable||busy||!last?.job_control;
+  const fresh=attentionFresh(),disabled=!fresh||!queueAvailable||busy||!last?.job_control;
+  const items=(attention?.items||[]).filter(item=>{
+    if(item.decision_protocol!=='parked.v1')return true;
+    const job=last?.jobs.find(j=>j.job_id===item.job_id);
+    return fresh&&queueAvailable&&job?.status==='pending'&&job.performance_offer?.status==='waiting'
+      &&job.performance_offer.attempt_id===item.attempt_id&&job.request_digest===item.request_digest;
+  });
   host.hidden=fresh&&items.length===0;
   host.innerHTML='<h2>'+(!fresh?'Operator attention unavailable or stale':'Needs you · '+items.filter(i=>i.status==='waiting').length)+'</h2>'+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+items.map(item=>{
     const job=last?.jobs.find(j=>j.job_id===item.job_id),p=job?.performance_window;
@@ -96,7 +102,7 @@ function renderAttention(){
     const usable=!disabled&&item.web_action&&(parked
       ? job?.status==='pending'&&job.performance_offer?.status==='waiting'&&job.performance_offer.attempt_id===item.attempt_id&&job.request_digest===item.request_digest
       : job?.status==='running'&&p?.attempt_id===item.attempt_id);
-    const controls=item.kind==='performance-confirmation'?(item.web_action?`<p>Quit Chrome or stop competing GPU activity before confirming this measurement.</p><div class="attention-actions"><button data-performance="start" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>▶ ${parked?'Confirm for next slot':'Start measurement'}</button><label>Remind in <input type="number" min="0.01" step="any" value="${esc(attentionDelays.get(item.id)||5)}" data-delay="${esc(item.id)}" aria-label="Reminder minutes"> minutes</label><button data-performance="defer" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Remind me later</button><button data-performance="cancel" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Cancel run</button></div>`:'<p class="meta">This running attempt predates shared web decisions. Answer its native prompt; an updated worker is required for web response.</p>'):item.kind==='runtime-overrun'?`<p class="meta">Owner message: ${esc(item.owner_delivery)}${item.owner_report?' · Owner reports: '+esc(item.owner_report.note):''}</p><div class="attention-actions">${item.status==='waiting'?`<button data-watch="${esc(item.id)}" ${disabled?'disabled':''}>Keep watching · dismiss popup</button>`:'<span class="meta">Watching; job remains running</span>'}${job?.pause_control?.supported?`<button data-attention-pause="${esc(item.job_id)}" ${disabled?'disabled':''}>Ⅱ Request safe pause</button>`:'<span class="meta">Pause unsupported; see job controls to contact owner</span>'}</div>`:'';
+    const controls=item.kind==='performance-confirmation'?(item.web_action?`<p>Quit Chrome or stop competing GPU activity before confirming this measurement.</p><div class="attention-actions"><button data-performance="start" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>▶ Start measurement</button><label>Remind in <input type="number" min="0.01" step="any" value="${esc(attentionDelays.get(item.id)||5)}" data-delay="${esc(item.id)}" aria-label="Reminder minutes"> minutes</label><button data-performance="defer" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Remind me later</button><button data-performance="cancel" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Cancel run</button></div>`:'<p class="meta">This running attempt predates shared web decisions. Answer its native prompt; an updated worker is required for web response.</p>'):item.kind==='runtime-overrun'?`<p class="meta">Owner message: ${esc(item.owner_delivery)}${item.owner_report?' · Owner reports: '+esc(item.owner_report.note):''}</p><div class="attention-actions">${item.status==='waiting'?`<button data-watch="${esc(item.id)}" ${disabled?'disabled':''}>Keep watching · dismiss popup</button>`:'<span class="meta">Watching; job remains running</span>'}${job?.pause_control?.supported?`<button data-attention-pause="${esc(item.job_id)}" ${disabled?'disabled':''}>Ⅱ Request safe pause</button>`:'<span class="meta">Pause unsupported; see job controls to contact owner</span>'}</div>`:'';
     return `<article id="attention-${esc(item.id)}"><strong>${esc(item.title)}</strong>${item.agent_id?'<div class="meta">'+esc(document.body.dataset.identityLabel||'Agent')+': '+esc(item.agent_id)+' · '+esc(item.job_id)+'</div>':''}<p>${esc(item.summary||'')}</p>${controls}<div class="attention-actions"><a href="${esc(item.target_url)}">${item.kind==='smoke'?'Open request':'View job and controls'}</a></div></article>`;
   }).join('');
   host.querySelectorAll('[data-delay]').forEach(n=>n.oninput=()=>attentionDelays.set(n.dataset.delay,n.value));
@@ -112,7 +118,7 @@ async function answerPerformance(id,action){
   const minutes=Number(attentionDelays.get(item.id)||5);if(action==='defer'&&(!Number.isFinite(minutes)||minutes<=0)){err('Choose a positive reminder delay');return}
   const answer={job_id:id,request_digest:job.request_digest,attempt_id:item.attempt_id,action,defer_minutes:minutes};
   const parked=item.decision_protocol==='parked.v1';
-  if(parked&&(!job.performance_offer||job.performance_offer.attempt_id!==item.attempt_id||job.request_digest!==item.request_digest))return;
+  if(parked&&(job.performance_offer?.status!=='waiting'||job.performance_offer.attempt_id!==item.attempt_id||job.request_digest!==item.request_digest))return;
   try{await post(parked?'/api/performance-offer':'/api/performance-decision',parked?answer:{...answer,expected_started_at:job.started_at});await loadAttention()}catch(e){err(e.message)}
 }
 async function pauseAttention(id,itemId){
@@ -649,11 +655,13 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
     lease_payload, lease_blocker = lease_controls.observe(queue_dir)
     running_dir = queue_dir / 'running'
     running_ids = sorted(path.name for path in running_dir.iterdir()) if running_dir.is_dir() else []
+    if actionable and not performance_admission.can_prompt(
+            queue_dir, running=running_ids, paused=paused, lease_blocker=lease_blocker):
+        actionable = None
     for row in jobs:
         offer = row.get('performance_offer')
         if (offer and offer['status'] == 'waiting'
-                and (paused or lease_blocker or len(running_ids) > 1
-                     or actionable is None or row['job_id'] != actionable.name)):
+                and (actionable is None or row['job_id'] != actionable.name)):
             offer['status'] = 'queued'
     try:
         dispatch_state={'policy':dispatch.policy(queue_dir),'last_class':dispatch.last_class(queue_dir),'error':classification_error}
