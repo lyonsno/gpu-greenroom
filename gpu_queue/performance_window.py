@@ -140,10 +140,16 @@ def answer_from_decision(value):
     return {'defer_minutes':value['defer_minutes']} if value['action']=='defer' else value['action']=='start'
 
 
+def _notification_library():
+    if os.environ.get('GPU_GREENROOM_DISABLE_NATIVE_UI') == '1':
+        raise RuntimeError('Greenroom native UI disabled for this process')
+    return ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+
+
 def _native_prompt(spec, error_message=None, *, check_answer=None):
     if sys.platform != 'darwin':
         raise RuntimeError('Native performance confirmation requires the macOS console')
-    cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    cf = _notification_library()
     cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
     cf.CFStringCreateWithCString.restype = ctypes.c_void_p
     cf.CFRelease.argtypes = [ctypes.c_void_p]
@@ -290,7 +296,7 @@ def native_dialog(spec):
 def native_notice(title, message, level):
     if sys.platform != 'darwin':
         raise RuntimeError('Native performance notification requires the macOS console')
-    cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+    cf = _notification_library()
     cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
     cf.CFStringCreateWithCString.restype = ctypes.c_void_p
     cf.CFRelease.argtypes = [ctypes.c_void_p]

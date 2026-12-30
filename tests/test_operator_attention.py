@@ -101,7 +101,7 @@ def test_web_winner_cancels_the_exact_native_notification(tmp_path,monkeypatch):
     cf.CFUserNotificationCancel.return_value = 0
     cf.CFStringCreateWithCString.return_value = 10
     monkeypatch.setattr(performance_window.sys,'platform','darwin')
-    monkeypatch.setattr(performance_window.ctypes,'CDLL',lambda _:cf)
+    monkeypatch.setattr(performance_window, '_notification_library', lambda: cf)
     monkeypatch.setattr(performance_window.ctypes.c_void_p,'in_dll',lambda *_:Mock(value=100))
     def receive(*args):
         assert args[0:2] == (99,.25), 'Receive slice is not an operator timeout'
