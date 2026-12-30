@@ -32,7 +32,7 @@ def write_durable(path: Path, payload: dict):
         temporary.unlink(missing_ok=True)
 
 
-def transition(queue: GPUQueue, *, action: str, request_id: str, owner: str, epoch=None):
+def transition(queue: GPUQueue, *, action: str, request_id: str, owner: str, epoch=None, expected_pause=None):
     if action not in {'pause', 'resume'}:
         raise ValueError('only pause and resume are supported')
     if not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', request_id):
@@ -42,6 +42,10 @@ def transition(queue: GPUQueue, *, action: str, request_id: str, owner: str, epo
     if action == 'resume' and (not isinstance(epoch, str) or not epoch):
         raise ValueError('resume requires the exact observed pause epoch')
     request = {'action': action, 'request_id': request_id, 'owner': owner, 'epoch': epoch}
+    if expected_pause is not None:
+        if action != 'resume' or not isinstance(expected_pause, dict):
+            raise ValueError('expected_pause must be an observed pause on resume')
+        request['expected_pause'] = expected_pause
     with queue._withdrawals_after_unlock() as retired, queue._coordination_lock():
         directory = queue.queue_dir / 'operator-actions'
         directory.mkdir(exist_ok=True)
@@ -54,9 +58,8 @@ def transition(queue: GPUQueue, *, action: str, request_id: str, owner: str, epo
             if previous.get('phase') != 'completed':
                 raise RuntimeError(f'incomplete control transition: inspect {receipt_path}')
             return previous['result']
-        before = queue._read_pause_state_locked()
-        if action == 'resume' and before is not None and before.get('epoch') != epoch:
-            raise ValueError('pause epoch changed; refresh before resuming')
+        before = (queue._resume_target_locked(epoch, expected_pause, console=True)
+                  if action == 'resume' else queue._read_pause_state_locked())
         effective_epoch = before.get('epoch') if before else (uuid.uuid4().hex if action == 'pause' else epoch)
         result = {
             'action': action, 'owner': owner, 'epoch': effective_epoch,

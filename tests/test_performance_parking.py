@@ -1517,16 +1517,21 @@ def test_maintenance_release_loses_authority_on_panic(tmp_path):
     assert not queue.resume(owner='operator', epoch=panic['epoch'])['effective_paused']
 
 
-def test_monitor_resume_applies_only_to_the_displayed_pause(tmp_path):
+@pytest.mark.parametrize('receipted', [False, True])
+def test_monitor_resume_applies_only_to_the_displayed_pause(tmp_path, receipted):
     queue = enabled(tmp_path)
     hold = queue.pause(owner='prior', contention_class='manual')
     queue.panic(owner='operator', kill_unmanaged_webgpu=False)
     panic = queue.pause_state()
-    api = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(queue, 'secret'))
+    handler = make_handler(queue.queue_dir if receipted else queue, 'secret',
+                           admission_control=receipted, job_control=True, local_operator=True)
+    api = ThreadingHTTPServer(('127.0.0.1', 0), handler)
     thread = threading.Thread(target=api.serve_forever, daemon=True)
     thread.start()
+    actions = iter(['stale','legacy','current','missing'])
     def release(**fields):
-        payload = json.dumps({'epoch':panic['epoch'], **fields}).encode()
+        payload = json.dumps({'requested_by':'operator-console', 'request_id':next(actions),
+                              'epoch':panic['epoch'], **fields}).encode()
         with urlopen(Request(f'http://127.0.0.1:{api.server_port}/api/resume', data=payload,
                             headers={'Authorization':'Bearer secret','Content-Type':'application/json'})) as reply:
             return json.load(reply)

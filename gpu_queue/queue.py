@@ -1154,6 +1154,23 @@ class GPUQueue:
         self._notify_withdrawn_starts(retired)
         return ack
 
+    def _resume_target_locked(self, epoch, expected_pause, *, console=False):
+        """Compare the observed hold at release, not just its escalation-stable epoch."""
+        existing = self._read_pause_state_locked()
+        observed_epoch = (existing or {}).get('epoch')
+        if (expected_pause is not None and existing != expected_pause) or (
+                console and expected_pause is None and (existing or {}).get('contention_class') == 'panic'):
+            raise PauseStateError(
+                "pause record changed; refresh before resuming",
+                expected_epoch=epoch, observed_epoch=observed_epoch,
+            )
+        if existing is not None and epoch is not None and observed_epoch != epoch:
+            raise PauseStateError(
+                f"pause epoch mismatch: requested {epoch!r}, observed {observed_epoch!r}",
+                expected_epoch=epoch, observed_epoch=observed_epoch,
+            )
+        return existing
+
     def resume(
         self,
         *,
@@ -1163,13 +1180,7 @@ class GPUQueue:
     ) -> dict:
         """Release a pause, optionally matching the exact hold acquired by automation."""
         with self._withdrawals_after_unlock() as retired, self._coordination_lock():
-            existing = self._read_pause_state_locked()
-            if expected_pause is not None and existing != expected_pause:
-                raise PauseStateError(
-                    "pause record changed; refusing to release a different hold",
-                    expected_epoch=expected_pause.get('epoch'),
-                    observed_epoch=(existing or {}).get('epoch'),
-                )
+            existing = self._resume_target_locked(epoch, expected_pause)
             if existing is None:
                 return {
                     "schema": PAUSE_ACK_SCHEMA,
@@ -1184,12 +1195,6 @@ class GPUQueue:
                     "previous_pause": None,
                 }
             observed_epoch = existing.get("epoch")
-            if epoch is not None and observed_epoch != epoch:
-                raise PauseStateError(
-                    f"pause epoch mismatch: requested {epoch!r}, observed {observed_epoch!r}",
-                    expected_epoch=epoch,
-                    observed_epoch=observed_epoch,
-                )
             ack_at = time.time()
             started_pause_at = existing.get("effective_at") or existing.get("requested_at")
             paused_seconds = (

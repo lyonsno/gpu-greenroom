@@ -1051,7 +1051,8 @@ def make_handler(queue: GPUQueue | Path, token: str, *, read_only: bool = False,
                         return
                     root = queue if isinstance(queue, Path) else queue.queue_dir
                     result = transition(GPUQueue(root), action=path.removeprefix('/api/'),
-                        request_id=body.get('request_id'), owner=body.get('requested_by'), epoch=body.get('epoch'))
+                        request_id=body.get('request_id'), owner=body.get('requested_by'), epoch=body.get('epoch'),
+                        expected_pause=body.get('expected_pause'))
                 except SmokeRequestConflict as exc:
                     self._json(HTTPStatus.CONFLICT, {'error': str(exc)})
                     return
