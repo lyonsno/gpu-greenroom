@@ -996,16 +996,13 @@ class GPUQueue:
                 )
             if escalate:
                 now_ts = time.time()
-                # A panic supersedes the prior hold. A queued installer or a
-                # stale Resume button must not be able to release it.
-                escalated_epoch = uuid.uuid4().hex
+                escalated_epoch = observed_epoch or uuid.uuid4().hex
                 state = {
                     **existing,
                     "schema": PAUSE_STATE_SCHEMA,
                     "status": "effective",
                     "owner": owner,
                     "epoch": escalated_epoch,
-                    "previous_epoch": observed_epoch,
                     "contention_class": contention_class or existing.get("contention_class"),
                     "queue_dir": str(self.queue_dir.resolve()),
                     "requested_at": existing.get("requested_at") or requested_at,

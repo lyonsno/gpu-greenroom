@@ -449,7 +449,7 @@ function askCancel(id,force=false){
 }
 async function confirmCancel(){const selection=cancelSelection;if(!selection)return;document.querySelector('#cancelDialog').close();try{await post('/api/job-cancel',selection)}catch(e){err(e.message)}}
 async function act(kind,id){askCancel(id,kind==='kill')}
-document.querySelector('#pause').onclick=()=>post('/api/pause',{requested_by:'operator-console'}).catch(e=>err(e.message));document.querySelector('#resume').onclick=()=>post('/api/resume',{requested_by:'operator-console',epoch:last?.pause_state?.epoch}).catch(e=>err(e.message));document.querySelector('#refresh').onclick=()=>{load();loadAttention()};document.querySelector('#refreshSmoke').onclick=loadSmoke;bindDropTargets();bindAttentionLinks();initFreshness();updateFreshness();renderAttention();load();loadSmoke();loadAttention();setInterval(()=>{if(liveQueueView()&&!queueLoading)load();if(!smokeLoading)loadSmoke();loadAttention()},pollMs);setInterval(()=>{updateFreshness();renderAttention()},1000);document.addEventListener('visibilitychange',()=>{updateFreshness();renderAttention();if(!document.hidden){load();loadSmoke();loadAttention()}});
+document.querySelector('#pause').onclick=()=>post('/api/pause',{requested_by:'operator-console'}).catch(e=>err(e.message));document.querySelector('#resume').onclick=()=>post('/api/resume',{requested_by:'operator-console',epoch:last?.pause_state?.epoch,expected_pause:last?.pause_state}).catch(e=>err(e.message));document.querySelector('#refresh').onclick=()=>{load();loadAttention()};document.querySelector('#refreshSmoke').onclick=loadSmoke;bindDropTargets();bindAttentionLinks();initFreshness();updateFreshness();renderAttention();load();loadSmoke();loadAttention();setInterval(()=>{if(liveQueueView()&&!queueLoading)load();if(!smokeLoading)loadSmoke();loadAttention()},pollMs);setInterval(()=>{updateFreshness();renderAttention()},1000);document.addEventListener('visibilitychange',()=>{updateFreshness();renderAttention();if(!document.hidden){load();loadSmoke();loadAttention()}});
 </script></body></html>"""
 
 
@@ -1075,7 +1075,10 @@ def make_handler(queue: GPUQueue | Path, token: str, *, read_only: bool = False,
                 elif path == "/api/pause":
                     result = queue.pause(owner=actor, contention_class="operator-console")
                 elif path == "/api/resume":
-                    result = queue.resume(owner=actor, epoch=body.get("epoch"))
+                    seen = body.get('expected_pause')
+                    if not isinstance(seen, dict):
+                        raise ValueError('Refresh Greenroom to verify the current pause before resuming')
+                    result = queue.resume(owner=actor, epoch=body.get("epoch"), expected_pause=seen)
                 elif path == "/api/cancel":
                     job_id = str(body["job_id"])
                     if not queue.cancel(job_id):

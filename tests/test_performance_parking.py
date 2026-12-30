@@ -1503,6 +1503,7 @@ def test_producer_owns_measurement_input_through_dispatch(tmp_path, monkeypatch,
 
 
 def test_maintenance_release_loses_authority_on_panic(tmp_path):
+    # Escalation keeps this epoch for the running job and watchers.
     from gpu_queue.queue import PauseStateError
     queue = enabled(tmp_path)
     pause = queue.pause(owner='installer', contention_class='dispatch-maintenance')
@@ -1510,27 +1511,38 @@ def test_maintenance_release_loses_authority_on_panic(tmp_path):
     with performance_admission.release_fence(queue.queue_dir):
         queue.panic(owner='operator', kill_unmanaged_webgpu=False)
         with pytest.raises(PauseStateError):
-            queue.resume(owner='installer', epoch=pause['epoch'])
+            queue.resume(owner='installer', epoch=pause['epoch'], expected_pause=pause['pause_state'])
     panic = queue.pause_state()
     assert panic['contention_class'] == 'panic' and panic['owner'] == 'operator'
     assert not queue.resume(owner='operator', epoch=panic['epoch'])['effective_paused']
 
 
-def test_install_release_matches_full_pause_even_if_legacy_client_reuses_epoch(tmp_path):
-    from gpu_queue.queue import PauseStateError
+def test_monitor_resume_applies_only_to_the_displayed_pause(tmp_path):
     queue = enabled(tmp_path)
-    hold = queue.pause(owner='installer', contention_class='dispatch-maintenance')
-    release = dict(owner='installer', epoch=hold['epoch'], expected_pause=hold['pause_state'])
-    queue.panic(owner='legacy-panic', kill_unmanaged_webgpu=False)
-    # The previous client retained the epoch on escalation.
-    legacy = {**queue.pause_state(), 'epoch':hold['epoch']}
-    queue._write_json_atomic(queue.pause_path, legacy)
-    with pytest.raises(PauseStateError, match='pause record changed'):
-        queue.resume(**release)
-    assert queue.pause_state() == legacy
-    assert queue.resume(owner='operator', epoch=legacy['epoch'], expected_pause=legacy)['previous_pause'] == legacy
-    with pytest.raises(PauseStateError, match='pause record changed'):
-        queue.resume(**release)
+    hold = queue.pause(owner='prior', contention_class='manual')
+    queue.panic(owner='operator', kill_unmanaged_webgpu=False)
+    panic = queue.pause_state()
+    api = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(queue, 'secret'))
+    thread = threading.Thread(target=api.serve_forever, daemon=True)
+    thread.start()
+    def release(**fields):
+        payload = json.dumps({'epoch':panic['epoch'], **fields}).encode()
+        with urlopen(Request(f'http://127.0.0.1:{api.server_port}/api/resume', data=payload,
+                            headers={'Authorization':'Bearer secret','Content-Type':'application/json'})) as reply:
+            return json.load(reply)
+    try:
+        for stale in ({'expected_pause':hold['pause_state']}, {}):
+            with pytest.raises(HTTPError) as exc:
+                release(**stale)
+            assert exc.value.code == 409 and queue.pause_state() == panic
+        assert release(expected_pause=panic)['previous_pause'] == panic
+        with pytest.raises(HTTPError) as exc:
+            release(expected_pause=panic)
+        assert exc.value.code == 409
+    finally:
+        api.shutdown()
+        api.server_close()
+        thread.join()
 
 
 def test_resolved_command_preserves_hint_and_rejects_substitution(tmp_path, monkeypatch):
