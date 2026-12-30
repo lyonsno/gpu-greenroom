@@ -1081,18 +1081,22 @@ class GPUQueue:
         }
 
     @contextmanager
-    def _performance_control(self):
+    def _withdrawals_after_unlock(self):
         retired = []
         try:
-            with self._coordination_lock():
-                starts = list(performance_admission.starts_locked(self.queue_dir))
-                try:
-                    yield
-                finally:
-                    if starts:
-                        retired.extend(performance_admission.retire_displaced_locked(self.queue_dir, starts))
+            yield retired
         finally:
             self._notify_withdrawn_starts(retired)
+
+    @contextmanager
+    def _performance_control(self, *, job_id=None):
+        with self._withdrawals_after_unlock() as retired, self._coordination_lock():
+            starts = list(performance_admission.starts_locked(self.queue_dir, job_id=job_id))
+            try:
+                yield
+            finally:
+                if starts:
+                    retired.extend(performance_admission.retire_displaced_locked(self.queue_dir, starts))
 
     def _retire_paused_starts_locked(self):
         retired = []
@@ -1107,6 +1111,13 @@ class GPUQueue:
     def _notify_withdrawn_starts(self, retired):
         if not retired:
             return
+        try:
+            self._send_withdrawal([item for item, _ in retired])
+        finally:
+            for _, fence in retired:
+                fence.close()
+
+    def _send_withdrawal(self, retired):
         ids = ', '.join(item['job_id'] for item in retired)
         report = {'action': 'pause-withdrawal', 'attempts': retired, 'requested_at': time.time(),
                   'human_observation': 'unverified'}
@@ -1150,7 +1161,7 @@ class GPUQueue:
         epoch: str | None = None,
     ) -> dict:
         """Resume a paused queue, rejecting a stale explicit pause epoch."""
-        with self._coordination_lock():
+        with self._withdrawals_after_unlock() as retired, self._coordination_lock():
             existing = self._read_pause_state_locked()
             if existing is None:
                 return {
@@ -1179,7 +1190,7 @@ class GPUQueue:
                 if isinstance(started_pause_at, (int, float))
                 else None
             )
-            retired = list(performance_admission.retire_starts_locked(self.queue_dir))
+            retired.extend(performance_admission.retire_starts_locked(self.queue_dir))
             self.pause_path.unlink()
             self._emit_event_locked(
                 "queue_resumed",
@@ -1204,7 +1215,6 @@ class GPUQueue:
                 "paused_seconds": paused_seconds,
                 "previous_pause": existing,
             }
-        self._notify_withdrawn_starts(retired)
         return ack
 
     def is_paused(self) -> bool:
@@ -1254,6 +1264,7 @@ class GPUQueue:
             if raise_on_blocked:
                 raise RuntimeError("gpu.lock is held; cannot claim external lease")
             return None
+        retired = []
         try:
             with self._coordination_lock():
                 if any((self.queue_dir / "running").iterdir()):
@@ -1262,7 +1273,9 @@ class GPUQueue:
                             "unresolved running workload blocks external lease claim"
                         )
                     return None
-                if any(performance_admission.starts_locked(self.queue_dir)):
+                retired.extend(performance_admission.retire_unavailable_locked(self.queue_dir))
+                if (performance_admission.withdrawing(self.queue_dir)
+                        or any(performance_admission.starts_locked(self.queue_dir))):
                     if raise_on_blocked:
                         raise RuntimeError('confirmed measurement has priority over external lease')
                     return None
@@ -1351,6 +1364,7 @@ class GPUQueue:
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
+            self._notify_withdrawn_starts(retired)
 
     def renew_lease(
         self,
@@ -1935,7 +1949,7 @@ class GPUQueue:
 
         Uses the short transition lock shared with run_one().
         """
-        with self._performance_control():
+        with self._performance_control(job_id=job_id):
             pending_dir = next((self.queue_dir / sub / job_id for sub in ('pending', 'deferred')
                                 if (self.queue_dir / sub / job_id).is_dir()), None)
             if pending_dir is None:
@@ -2329,7 +2343,7 @@ class GPUQueue:
         eligible_paths = None
         try:
             with self._coordination_lock():
-                if self.is_paused():
+                if self.is_paused() or performance_admission.withdrawing(self.queue_dir):
                     return False
                 if self._worker_shutdown_requested:
                     return False
@@ -2366,6 +2380,8 @@ class GPUQueue:
                         choices, launch = performance_admission.advance_locked(
                             self.queue_dir, dispatch_policy, effective_claimant, min_free, job_types, retired,
                         )
+                        if retired:
+                            return True  # Release the operator before polling for another job.
                         job_dir, confirmed_offer = choices[0] if choices else (None, None)
                         eligible_paths = {path for path, _ in choices}
                     else:
@@ -2531,9 +2547,9 @@ class GPUQueue:
 
             cmd, job_cwd, job_env = launch.argv, launch.cwd, launch.env
             job_defaults, job_timeout = launch.defaults, launch.timeout
-            ignored_params, substitutions = launch.ignored, launch.substitutions
+            ignored_params = launch.ignored
             source_attestation_mode = launch.config.get("source_attestation")
-            runtime_identity_template = launch.config.get("runtime_identity_cmd")
+            runtime_cmd = launch.config.get("runtime_identity_cmd")
             artifact_manifest_patterns = launch.config.get("artifact_manifest")
             from .producer_checkpoints import assert_current as assert_producer_checkpoint
             from .producer_checkpoints import typed_command_metadata
@@ -2543,7 +2559,6 @@ class GPUQueue:
                 if is_command_job and typed is not None:
                     job_defaults = typed['defaults']
                     ignored_params = typed['ignored_params']
-                    substitutions = typed['substitutions']
             except (ValueError, OSError, KeyError, TypeError) as error:
                 state.status, state.failure_phase, state.exit_code = JobStatus.FAILED, 'producer_checkpoint_preflight', -1
                 state.error_message = str(error)
@@ -2617,8 +2632,7 @@ class GPUQueue:
                     state.error_message = str(exc)
                     state.exit_code = -1
 
-            if state.status == JobStatus.RUNNING and runtime_identity_template:
-                runtime_cmd = [_safe_substitute(part, substitutions) for part in runtime_identity_template]
+            if state.status == JobStatus.RUNNING and runtime_cmd:
                 try:
                     probe = subprocess.run(
                         runtime_cmd,

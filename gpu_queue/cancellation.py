@@ -123,7 +123,8 @@ def request(queue, *, job_id, request_digest, expected_status, expected_started_
     body = dict(job_id=job_id, request_digest=request_digest, expected_status=expected_status,
                 expected_started_at=expected_started_at, request_id=request_id,
                 requested_by=requested_by, force=force)
-    with queue._performance_control():
+    with (queue._performance_control(job_id=job_id) if expected_status == 'pending'
+          else queue._coordination_lock()):
         directory = queue.queue_dir/'operator-actions'
         directory.mkdir(exist_ok=True)
         receipt_path = directory/f'{request_id}.json'

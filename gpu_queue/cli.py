@@ -492,6 +492,8 @@ def cmd_worker(args):
         print("\nWorker stopped.")
         signal.signal(signal.SIGINT, previous_sigint)
         signal.signal(signal.SIGTERM, previous_sigterm)
+        from .performance_admission import withdraw_worker
+        withdraw_worker(queue)
 
 
 def cmd_pause(args):

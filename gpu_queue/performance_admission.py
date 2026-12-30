@@ -109,15 +109,41 @@ def recover_cancellations_locked(queue):
             _cancel_locked(queue, path, offer)
 
 
-def _retire(path, offer):
+def _archive(path, offer):
     history = path / 'performance-offers'
     history.mkdir(exist_ok=True)
     (path / OFFER).rename(history / (offer['attempt_id'] + '.json'))
-    return {'job_id': path.name, 'attempt_id': offer['attempt_id']}
 
 
-def starts_locked(root):
+def _retire(path, offer):
+    # Keep claims fenced until notification has been attempted, without
+    # holding the execution or control lock over desktop I/O. A process exit
+    # releases the fence, so a dead notifier cannot wedge the queue.
+    fence = (path.parent.parent / '.performance-withdrawal.lock').open('a')
+    try:
+        fcntl.flock(fence, fcntl.LOCK_SH)
+        _archive(path, offer)
+        return {'job_id': path.name, 'attempt_id': offer['attempt_id']}, fence
+    except BaseException:
+        fence.close()
+        raise
+
+
+def withdrawing(root):
+    try:
+        with (root / '.performance-withdrawal.lock').open('rb') as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def starts_locked(root, *, job_id=None):
     for path in (root / 'pending').iterdir():
+        if job_id is not None and path.name != job_id:
+            continue
         if (path / OFFER).is_file():
             offer = read_offer(path)
             if offer and offer.get('decision', {}).get('action') == 'start':
@@ -138,6 +164,32 @@ def retire_displaced_locked(root, starts):
         if cancelled.is_dir() and not path.exists():
             yield _retire(cancelled, offer)
         elif not order(root, [path], config) or offer['decision']['admission'] != _binding(root, config):
+            yield _retire(path, offer)
+
+
+def withdraw_worker(queue):
+    """Retire this issuer's open questions and Starts, but keep reminders."""
+    from .queue import GPUQueue
+    pid = os.getpid()
+    identity = GPUQueue._process_start_identity(pid)
+    with queue._withdrawals_after_unlock() as retired, queue._coordination_lock():
+        for path in (queue.queue_dir / 'pending').iterdir():
+            if not (path / OFFER).is_file():
+                continue
+            offer = read_offer(path)
+            worker = (offer or {}).get('worker') or {}
+            if not identity or worker.get('pid') != pid or worker.get('start') != identity:
+                continue
+            action = offer.get('decision', {}).get('action')
+            if action == 'start':
+                retired.append(_retire(path, offer))
+            elif action is None:
+                _archive(path, offer)
+
+
+def retire_unavailable_locked(root):
+    for path, offer in starts_locked(root):
+        if _worker_blocker(path, offer):
             yield _retire(path, offer)
 
 
@@ -202,10 +254,11 @@ def _next(root, config):
         return runnable, None
 
     def rank(path):
-        request, _, item = candidates[path]
-        if item and item.get('worker'):
+        item = candidates[path][2]
+        if item:
             return (0, item.get('place_at', item['offered_at']), path.name)
-        return (1, request['submitted_at'], path.name)
+        # Stable sort preserves effective dispatch order, including Quick.
+        return (1,)
 
     # Only deliberate operator placement can move ahead of an existing
     # question. Even placement cannot take a slot already granted to Start.
@@ -232,12 +285,12 @@ def plan(root, config):
     if not slot:
         return runnable, None
     path, _, _, offer = slot
-    if not offer or _worker_blocker(path, offer):
-        return runnable, None
-    decision = offer.get('decision')
-    if decision and decision.get('admission') == _binding(root, config):
+    if offer and offer.get('decision', {}).get('action') == 'start':
+        # Read paths cannot release a Start, even if its issuer has died.
         return [(path, offer), *runnable], None
-    return runnable, None if decision else path
+    if not offer or _worker_blocker(path, offer) or withdrawing(root):
+        return runnable, None
+    return runnable, path
 
 
 def ordered(root, config):
@@ -271,6 +324,7 @@ def advance_locked(root, config, claimant, min_free, job_types, retired):
         if (decision['admission'] != _binding(root, config) or _worker_blocker(path, offer)
                 or (issuer['pid'] == worker['pid'] and worker != issuer)):
             retired.append(_retire(path, offer))
+            ordinary = []
             offer = None
         elif worker.get('blocked'):
             return [], None
@@ -301,7 +355,7 @@ def advance_locked(root, config, claimant, min_free, job_types, retired):
 
 def can_prompt(root, *, running, paused, lease_blocker, already_open=False):
     """Read-only availability check. Only the worker claims execution."""
-    if running or paused or lease_blocker:
+    if running or paused or lease_blocker or withdrawing(root):
         return False
     # An empty worker poll takes flock too. An open dialog follows actual
     # claims, not that transient probe. Start still checks exclusive access.

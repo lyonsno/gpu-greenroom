@@ -7,6 +7,7 @@ import re
 import time
 import uuid
 
+from . import performance_admission
 from .queue import GPUQueue, PAUSE_STATE_SCHEMA
 
 
@@ -41,7 +42,7 @@ def transition(queue: GPUQueue, *, action: str, request_id: str, owner: str, epo
     if action == 'resume' and (not isinstance(epoch, str) or not epoch):
         raise ValueError('resume requires the exact observed pause epoch')
     request = {'action': action, 'request_id': request_id, 'owner': owner, 'epoch': epoch}
-    with queue._coordination_lock():
+    with queue._withdrawals_after_unlock() as retired, queue._coordination_lock():
         directory = queue.queue_dir / 'operator-actions'
         directory.mkdir(exist_ok=True)
         sync_directory(queue.queue_dir)
@@ -81,7 +82,10 @@ def transition(queue: GPUQueue, *, action: str, request_id: str, owner: str, epo
                 'requested_at': result['requested_at'],
                 'effective_at': time.time(),
             })
-        elif action == 'resume' and before is not None:
+        if action == 'pause':
+            retired.extend(queue._retire_paused_starts_locked())
+        elif before is not None:
+            retired.extend(performance_admission.retire_starts_locked(queue.queue_dir))
             queue.pause_path.unlink()
             sync_directory(queue.queue_dir)
         try:

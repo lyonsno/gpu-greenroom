@@ -101,6 +101,7 @@ def queued_claim(queue, *, lease_id, **identity):
         required_worker_capabilities=[CLIENT_CAPABILITY])
     directory = queue.submit(request)
     request = JobRequest.from_json((directory / "request.json").read_text())
+    retired = []
     lock_fd = queue._try_execution_lock()
     try:
         with queue._coordination_lock():
@@ -155,13 +156,17 @@ def queued_claim(queue, *, lease_id, **identity):
             config = dispatch.policy(queue.queue_dir)
             if config['schema'] == dispatch.PERFORMANCE_SCHEMA:
                 performance_admission.recover_cancellations_locked(queue)
+            if lock_fd is not None:
+                retired.extend(performance_admission.retire_unavailable_locked(queue.queue_dir))
             ids = [path.name for path, _ in performance_admission.ordered(queue.queue_dir, config)]
             if job_id not in ids:
                 return {"status": "waiting", "jobId": job_id, "position": None, "ahead": [],
                         "queueHeld": True, "reason": "operator queue hold", "queueDir": str(queue.queue_dir)}
             running = sorted(path.name for path in (queue.queue_dir / "running").iterdir())
             blocked = current and current.lifecycle_state != LeaseStatus.RELEASED
-            if lock_fd is None or queue.is_paused() or running or blocked or ids[0] != job_id:
+            if (lock_fd is None or queue.is_paused() or running or blocked or ids[0] != job_id
+                    or performance_admission.withdrawing(queue.queue_dir)
+                    or any(performance_admission.starts_locked(queue.queue_dir))):
                 return {"status": "waiting", "jobId": job_id, "position": ids.index(job_id) + 1,
                     "ahead": ids[:ids.index(job_id)], "heldBy": ([current.owner] if blocked else running),
                     "paused": queue.is_paused(), "queueDir": str(queue.queue_dir)}
@@ -179,6 +184,7 @@ def queued_claim(queue, *, lease_id, **identity):
         if lock_fd is not None:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             lock_fd.close()
+        queue._notify_withdrawn_starts(retired)
 
 
 def withdraw(queue, *, lease_id):

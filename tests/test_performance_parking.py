@@ -272,6 +272,8 @@ def test_incompatible_worker_leaves_measurement_passive_and_ordinary_work_flows(
     offer = performance_admission.read_offer(path)
     performance_admission.answer(queue, **answer_args(offer), source='native')
     submit(queue, tmp_path/'ordinary2')
+    # Withdrawing an accepted Start is itself a poll; other work follows.
+    assert queue.run_one({}, claimant=worker) and not (tmp_path/'ordinary2').exists()
     assert queue.run_one({}, claimant=worker) and (tmp_path/'ordinary2').exists()
     assert not (tmp_path/'measure').exists()
 
@@ -880,3 +882,234 @@ def test_direct_lease_cannot_steal_accepted_start(tmp_path):
                              profile='fixture', supports_checkpoints=False, interruptible=True,
                              raise_on_blocked=False) is None
     assert queue.run_one({}) and (tmp_path/'measurement').exists()
+
+
+@pytest.mark.parametrize('accepted', [False, True])
+def test_worker_shutdown_retires_its_own_offers_before_exit(tmp_path, monkeypatch, accepted):
+    from types import SimpleNamespace
+    from gpu_queue import cli
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'command', performance=True)
+    notices = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notices)
+    monkeypatch.setattr(cli, 'get_queue', lambda args: queue)
+    offered = []
+    poll = queue.run_one
+
+    def last_poll(*args, **kw):
+        assert not poll(*args, **kw)
+        item = performance_admission.read_offer(path)
+        offered.append(item)
+        if accepted:
+            performance_admission.answer(queue, **answer_args(item), source='operator-console')
+        queue.request_worker_shutdown()
+        return False
+
+    monkeypatch.setattr(queue, 'run_one', last_poll)
+    cli.cmd_worker(SimpleNamespace(queue_dir=queue.queue_dir, poll=0))
+    assert not (tmp_path/'command').exists()
+    assert notices.call_count == int(accepted)
+    assert performance_admission.read_offer(path) is None
+    with pytest.raises(ValueError, match='changed'):
+        performance_admission.answer(queue, **answer_args(offered[0]), source='native')
+    assert not GPUQueue(queue.queue_dir).run_one({})
+    assert visible_prompts(queue) == [job.job_id]
+    assert notices.call_count == int(accepted)
+
+
+def test_other_worker_shutdown_leaves_the_issuer_in_charge(tmp_path):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'command', performance=True)
+    assert not queue.run_one({})
+    item = performance_admission.read_offer(path)
+    performance_admission.answer(queue, **answer_args(item), source='native')
+    before = performance_admission.read_offer(path)
+    probe = """
+from gpu_queue import cli
+from types import SimpleNamespace
+from gpu_queue.queue import GPUQueue
+import sys
+queue = GPUQueue(sys.argv[1])
+queue.request_worker_shutdown()
+cli.get_queue = lambda args: queue
+cli.cmd_worker(SimpleNamespace(queue_dir=sys.argv[1], poll=0))
+"""
+    subprocess.run([sys.executable, '-c', probe, str(queue.queue_dir)], check=True)
+    assert performance_admission.read_offer(path) == before
+    assert queue.run_one({}) and (tmp_path/'command').exists()
+
+
+def test_console_pause_resume_retires_accepted_attempt(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'marker', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(path)
+    notices = Mock()
+    monkeypatch.setattr(performance_window, 'native_notice', notices)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(
+        queue, 'test-token', local_operator=True, job_control=True, admission_control=True))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    def post(route, **body):
+        url = f'http://127.0.0.1:{server.server_port}/api/{route}'
+        with urlopen(Request(url, data=json.dumps(body).encode(), headers={
+                'Authorization':'Bearer test-token', 'Content-Type':'application/json'})) as response:
+            return json.load(response)
+    try:
+        assert post('performance-offer', **answer_args(offer), defer_minutes=5)['action'] == 'start'
+        paused = post('pause', request_id='pause', requested_by='operator')
+        assert paused['effective_paused'] and not queue.run_one({})
+        assert post('pause', request_id='pause', requested_by='operator') == paused
+        post('resume', request_id='resume', requested_by='operator', epoch=paused['epoch'])
+        assert not queue.run_one({}) and not (tmp_path/'marker').exists()
+        assert performance_admission.read_offer(path)['attempt_id'] != offer['attempt_id']
+        notices.assert_called_once()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize('deferred', [True, False])
+def test_legacy_offer_keeps_its_place(tmp_path, deferred):
+    import time
+    queue = enabled(tmp_path)
+    delayed = JobRequest(job_type='command', input_path='', command_argv=[sys.executable, '-V'],
+                         performance_window='delayed')
+    job, path = submit(queue, tmp_path/'first', performance=True)
+    # Original v6 records had no worker, launch or place fields.
+    record = {'schema': performance_admission.SCHEMA, 'job_id': job.job_id,
+              'request_digest': performance_admission.dispatch.read_request(path/'request.json')[1],
+              'offered_at': time.time(), 'attempt_id': 'a'*32}
+    if deferred:
+        now = time.time()
+        record['decision'] = dict(action='defer', request_id='legacy', source='native',
+                                  decided_at=now, defer_seconds=300, deferred_until=now+300)
+    performance_admission.dispatch.atomic_write(path/'performance-offer.json', record)
+    late = queue.submit(delayed)
+    assert not queue.run_one({})
+    assert not performance_admission.read_offer(late)
+    assert visible_prompts(queue) == ([] if deferred else [job.job_id])
+
+
+def test_manual_quick_before_first_question_selects_measurement(tmp_path):
+    queue = enabled(tmp_path, 'two-class')
+    submit(queue, tmp_path/'slow', performance=True)
+    fast, path = submit(queue, tmp_path/'fast', performance=True)
+    digest = performance_admission.dispatch.read_request(path/'request.json')[1]
+    queue.override_dispatch(job_id=fast.job_id, service_class='quick', request_digest=digest,
+                            request_id='2a337359-2cad-4d75-a484-42f9b95635d4', requested_by='operator')
+    assert performance_admission.dispatch.pending_order(queue.queue_dir)[0] == path
+    assert not queue.run_one({})
+    assert visible_prompts(queue) == [fast.job_id]
+
+
+@pytest.mark.parametrize('malformed', [True, False])
+def test_registered_probe_cannot_break_or_retarget_the_launch(tmp_path, malformed):
+    from gpu_queue.cli import _load_job_types
+    queue = enabled(tmp_path)
+    probe = [1] if malformed else [sys.executable, '-c',
+        'import os; os.symlink("/usr/bin/false", "true"); print("ok")']
+    config = {'cmd':['true'], 'cwd':str(tmp_path), 'env':{'PATH':str(tmp_path)+':/usr/bin:/bin'},
+              'runtime_identity_cmd':probe}
+    (queue.queue_dir/'job_types.json').write_text(json.dumps({'probe':config}))
+    path = queue.submit(JobRequest(job_type='probe', input_path='', performance_window='probe'))
+    registry = _load_job_types(queue.queue_dir, strict=True)
+    if malformed:
+        assert queue.run_one(registry)
+        receipt = json.loads((queue.queue_dir/'failed'/path.name/'receipt.json').read_text())
+        assert receipt['execution_started'] is False
+    else:
+        assert not queue.run_one(registry)
+        offer = performance_admission.read_offer(path)
+        performance_admission.answer(queue, **answer_args(offer), source='native')
+        assert queue.run_one(registry)
+        assert (tmp_path/'true').is_symlink()
+        receipt = json.loads((queue.queue_dir/'done'/path.name/'receipt.json').read_text())
+        assert receipt['workload_argv'][0] == offer['launch']['executable']
+    assert not list((queue.queue_dir / 'running').iterdir())
+    submit(queue, tmp_path/'following')
+    assert queue.run_one(registry) and (tmp_path/'following').exists()
+
+
+def test_running_cancel_ignores_malformed_unrelated_offer(tmp_path):
+    from tests.test_cancellation import cancel, wait_until
+    queue = enabled(tmp_path)
+    _, pending = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    req = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+        command_argv=[sys.executable, '-c', 'from pathlib import Path; import time; Path("started").touch()\n'
+                      'while not Path("stop").exists(): time.sleep(.02)'])
+    queue.submit(req)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(queue.run_one, {})
+        try:
+            wait_until(lambda: (tmp_path/'started').exists())
+            (pending/'performance-offer.json').write_text('{}')
+            state = queue.get_job(req.job_id)
+            assert cancel(queue, req, status='running', started=state.started_at)['status'] == 'cancelling'
+            wait_until(worker.done)
+        finally:
+            (tmp_path/'stop').touch()
+        assert worker.result()
+    assert queue.get_job(req.job_id).status.value == 'cancelled'
+
+
+@pytest.mark.parametrize('external', [False, True])
+def test_dead_worker_withdrawal_precedes_new_claim(tmp_path, external):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measure', performance=True)
+    # No CLI exit callback: the replacement must detect a departed issuer.
+    script = """
+import sys
+from pathlib import Path
+from gpu_queue import performance_admission as p
+from gpu_queue.queue import GPUQueue
+q = GPUQueue(Path(sys.argv[1]))
+assert not q.run_one({})
+item = p.read_offer(next((q.queue_dir/'pending').iterdir()))
+p.answer(q, job_id=item['job_id'], attempt_id=item['attempt_id'], request_id='ok',
+         request_digest=item['request_digest'], action='start', source='native')
+"""
+    subprocess.run([sys.executable, '-c', script, str(queue.queue_dir)], check=True)
+    if external:
+        first = external_claim(queue.queue_dir)
+        assert first['status'] == 'waiting'
+        assert not (queue.queue_dir/'leases/current.json').exists()
+    else:
+        submit(queue, tmp_path/'ordinary')
+        queue.run_one({})
+        assert not (tmp_path/'ordinary').exists()
+    assert not (tmp_path/'measure').exists()
+    releases = list(queue.control_receipts_dir.glob('*withdrawal.json'))
+    assert len(releases) == 1
+    assert json.loads(releases[0].read_text())['attempts'][0]['job_id'] == job.job_id
+    if external:
+        held = external_claim(queue.queue_dir)
+        assert held['status'] == 'held'
+        queue.release_lease(held['leaseId'], released_by='fixture', reason='finished')
+    else:
+        assert queue.run_one({}) and (tmp_path/'ordinary').exists()
+
+
+
+def test_withdrawal_fences_claims_without_holding_queue_locks(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    job, path = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)), source='native')
+    submit(queue, tmp_path/'ordinary')
+    observed = []
+
+    def releasing(*args):
+        # The native notifier can take time. No other worker can race ahead.
+        with queue._try_execution_lock(), queue._coordination_lock():
+            observed.append('unlocked')
+        observed.append(GPUQueue(queue.queue_dir).run_one({}))
+        observed.append(external_claim(queue.queue_dir)['status'])
+
+    monkeypatch.setattr(performance_window, 'native_notice', releasing)
+    queue.configure_dispatch({**POLICY, 'mode':'two-class'}, owner='test')
+    assert observed == ['unlocked', False, 'waiting']
+    assert not (tmp_path/'ordinary').exists()
+    assert queue.run_one({}) and (tmp_path/'ordinary').exists()

@@ -356,6 +356,11 @@ def resolve_launch(request, job_types):
     subs = {**defaults, **params, 'input_path':request.input_path, 'output_dir':request.output_dir}
     ignored = {k:v for k,v in params.items() if '{' + k + '}' not in ' '.join(template)}
     argv = [_safe_substitute(part, subs) for part in template]
+    probe = config.get('runtime_identity_cmd')
+    if probe is not None:
+        if not isinstance(probe, list) or not probe or not all(isinstance(s, str) for s in probe):
+            raise ValueError('invalid runtime identity command')
+        config = {**config, 'runtime_identity_cmd': [_safe_substitute(part, subs) for part in probe]}
     env = config.get('env')
     if isinstance(request.params.get('env'), dict):
         env = {**(env or {}), **request.params['env']}
@@ -377,7 +382,13 @@ def launch_binding(path, request, job_types, launch):
     cwd = Path(launch.cwd or os.getcwd()).absolute()
     search = os.pathsep.join(str(cwd / p) for p in os.get_exec_path({**os.environ, **env}))
     program = executable(launch.argv, cwd, {'PATH': search})
+    # Do not search PATH again after the probe (which may change the result).
+    launch.argv[0] = program
     binding = {'cwd':str(cwd), 'executable':program}
+    probe = launch.config.get('runtime_identity_cmd')
+    if probe is not None:
+        probe[0] = executable(probe, cwd, {'PATH': search})
+        binding['probe_executable'] = probe[0]
     if request.command_argv is None:
         binding.update(job_type=request.job_type, definition=digest(job_types[request.job_type]),
                        from_registry=getattr(job_types, 'from_registry', False))
@@ -392,6 +403,10 @@ def check_launch(path, binding):
         raise ValueError(f'validated input directory is unavailable: {cwd}')
     if not program.is_file() or not os.access(program, os.X_OK):
         raise ValueError(f'validated input is not executable: {program}')
+    if 'probe_executable' in binding:
+        probe = Path(binding['probe_executable'])
+        if not probe.is_file() or not os.access(probe, os.X_OK):
+            raise ValueError(f'validated identity probe is not executable: {probe}')
     if binding.get('from_registry'):
         from .cli import _load_job_types
         current = _load_job_types(path.parent.parent, strict=True)
