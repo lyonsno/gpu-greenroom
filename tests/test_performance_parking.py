@@ -73,6 +73,112 @@ def answer_args(offer, action='start'):
             'action': action}
 
 
+def visible_prompts(queue):
+    state = queue_snapshot(queue, 'active')
+    attention = snapshot(queue.queue_dir, state, 'http://127.0.0.1:8765/')
+    assert not attention['errors']
+    return [item['job_id'] for item in attention['items'] if item['kind'] == 'performance-confirmation']
+
+
+def test_no_offer_behind_earlier_work_and_only_one_measurement_at_a_time(tmp_path):
+    queue = enabled(tmp_path, 'two-class')
+    submit(queue, tmp_path/'first')
+    submit(queue, tmp_path/'second')
+    a, first = submit(queue, tmp_path/'measure-a', performance=True)
+    b, second = submit(queue, tmp_path/'measure-b', performance=True)
+    submit(queue, tmp_path/'later')
+    assert queue.run_one({}) and (tmp_path/'first').exists()
+    assert visible_prompts(queue) == [], 'the second ordinary job is still ahead'
+    assert queue.run_one({}) and (tmp_path/'second').exists()
+    assert queue.run_one({}) and (tmp_path/'later').exists()
+    assert visible_prompts(queue) == [a.job_id]
+    assert not (second/'performance-offer.json').exists()
+    offer = performance_admission.read_offer(first)
+    performance_admission.answer(queue, **answer_args(offer), source='native')
+    assert queue.run_one({}) and (tmp_path/'measure-a').exists()
+    assert not queue.run_one({})
+    assert visible_prompts(queue) == [b.job_id]
+
+
+def test_reminder_keeps_place_without_another_measurement_prompt(tmp_path, monkeypatch):
+    queue = enabled(tmp_path, 'two-class')
+    queue.configure_dispatch({**POLICY, 'mode':'two-class', 'quick_routes':{'test/fast':'test'}}, owner='test')
+    a, first = submit(queue, tmp_path/'measure-a', performance=True)
+    assert not queue.run_one({})
+    deferred = performance_admission.answer(queue, **answer_args(performance_admission.read_offer(first), 'defer'),
+                                             source='operator-console')
+    _, second = submit(queue, tmp_path/'measure-b', performance=True, route='test/fast')
+    submit(queue, tmp_path/'ordinary')
+    assert queue.run_one({}) and (tmp_path/'ordinary').exists()
+    assert visible_prompts(queue) == []
+    assert not (second/'performance-offer.json').exists()
+    monkeypatch.setattr(performance_admission.time, 'time', lambda: deferred['deferred_until']+1)
+    assert not queue.run_one({})
+    assert visible_prompts(queue) == [a.job_id]
+
+
+def test_preexisting_duplicate_offers_do_not_authorize_a_second_prompt(tmp_path):
+    queue = enabled(tmp_path)
+    job, first = submit(queue, tmp_path/'measure-a', performance=True)
+    assert not queue.run_one({})
+    _, second = submit(queue, tmp_path/'measure-b', performance=True)
+    # The previous v6 worker persisted an offer for every pending measurement.
+    legacy = performance_admission._offer(second, performance_admission.dispatch.read_request(second/'request.json')[1], None)
+    assert visible_prompts(queue) == [job.job_id]
+    with pytest.raises(ValueError, match='not next'):
+        performance_admission.answer(queue, **answer_args(legacy), source='native')
+    assert 'decision' not in performance_admission.read_offer(second)
+    assert 'decision' not in performance_admission.read_offer(first)
+
+
+def test_lost_slot_records_actual_native_failure_without_reprompting(tmp_path, monkeypatch):
+    queue = enabled(tmp_path, 'two-class')
+    queue.configure_dispatch({**POLICY, 'mode':'two-class', 'quick_routes':{'test/fast':'test'}}, owner='test')
+    job, first = submit(queue, tmp_path/'measure-a', performance=True)
+    assert not queue.run_one({})
+    offer = performance_admission.read_offer(first)
+    seen, returned = [], threading.Event()
+
+    def prompt(spec, message=None, *, check_answer):
+        seen.append((spec, message))
+        if len(seen)==1:
+            submit(queue, tmp_path/'urgent', route='test/fast')
+            return True
+        returned.set()
+        return None
+
+    monkeypatch.setattr(performance_window, '_native_prompt', prompt)
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert returned.wait(5)
+        assert len(seen)==2 and seen[1][0].get('admission_error') is True
+        assert 'earlier work' in seen[1][1]
+        notice = queue.queue_dir/'operator-attention'/('performance-offer-'+offer['attempt_id']+'.notice.json')
+        refusal = json.loads(notice.read_text())['rejected_answer']
+        assert refusal['action']=='start' and refusal['reason']==seen[1][1]
+        assert 'decision' not in performance_admission.read_offer(first)
+        assert not visible_prompts(queue)
+        assert queue.run_one({}) and (tmp_path/'urgent').exists()
+        assert visible_prompts(queue) == [job.job_id]
+    finally:
+        stop.set()
+
+
+def test_slot_error_dialog_is_not_another_chrome_or_cancel_request(monkeypatch):
+    cf = Mock()
+    cf.CFStringCreateWithCString.return_value = 10
+    cf.CFUserNotificationReceiveResponse.return_value = 0
+    monkeypatch.setattr(performance_window.sys, 'platform', 'darwin')
+    monkeypatch.setattr(performance_window.ctypes, 'CDLL', lambda *_: cf)
+    monkeypatch.setattr(performance_window.ctypes.c_void_p, 'in_dll', lambda *_: Mock(value=100))
+    spec = {'job_id':'fixture', 'reason':'test', 'route':'test', 'parked':True, 'admission_error':True}
+    assert performance_window._native_prompt(spec, 'Earlier work has priority') is None
+    strings = [args.args[1].decode() for args in cf.CFStringCreateWithCString.call_args_list]
+    assert any('Earlier work has priority' in s for s in strings)
+    assert 'Dismiss' in strings and 'Cancel run' not in strings
+    assert not any('Chrome' in s for s in strings)
+
+
 def test_exact_answer_executes_once_without_a_second_prompt(tmp_path):
     queue = enabled(tmp_path)
     marker = tmp_path / 'measurement'

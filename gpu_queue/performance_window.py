@@ -210,7 +210,11 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
                 ('AlternateButtonTitle', 'Confirm for next slot' if spec.get('parked') else 'Start measurement'),
                 ('OtherButtonTitle', 'Remind me later'), ('TextFieldTitles', 'Remind me in (minutes)'),
                 ('TextFieldValues', '5'))
-        if spec.get('attention_url'):
+        if spec.get('admission_error'):
+            fields = (('AlertHeader', 'Greenroom: decision not applied'),
+                      ('AlertMessage', f"{error_message}\n\nJob: {spec['job_id']}\nCheck the request in Greenroom."),
+                      ('DefaultButtonTitle', 'Dismiss'))
+        elif spec.get('attention_url'):
             fields = (('AlertHeader','Greenroom: runtime needs attention'),('AlertMessage',message),
                       ('DefaultButtonTitle','Dismiss popup'),('AlternateButtonTitle','Open Greenroom'))
         for name, text in fields:
@@ -250,6 +254,8 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
                 break
             if code != MACH_RCV_TIMED_OUT or not (spec.get('receipt_path') or check_answer):
                 raise OSError(code, 'Native performance response failed')
+        if spec.get('admission_error'):
+            return None
         if response.value == 2:
             value = cf.CFUserNotificationGetResponseValue(notification, key('TextFieldValues'), 0)
             if not value:

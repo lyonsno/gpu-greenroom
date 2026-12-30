@@ -276,23 +276,30 @@ def start(root, monitor_url, *, notices=True):
             return (not offer or offer['attempt_id'] != item['attempt_id']
                     or offer['request_digest'] != item['request_digest'] or 'decision' in offer)
 
+        spec = {'job_id':item['job_id'], 'owner':item.get('agent_id'),
+                'route':item.get('route') or 'Measurement', 'reason':item['summary'], 'parked':True}
         message = None
         try:
             while not settled():
-                reply = performance_window._native_prompt({
-                    'job_id':item['job_id'],'owner':item.get('agent_id'),'route':item.get('route') or 'Measurement',
-                    'reason':item['summary'],'parked':True}, message, check_answer=settled)
+                reply = performance_window._native_prompt(spec, message, check_answer=settled)
                 if reply is None or settled():
                     return
                 defer = isinstance(reply, dict) and 'defer_minutes' in reply
+                action = 'defer' if defer else 'start' if reply is True else 'cancel'
                 try:
                     performance_admission.answer(GPUQueue(root), job_id=item['job_id'],
                         request_digest=item['request_digest'], attempt_id=item['attempt_id'],
-                        request_id=uuid.uuid4().hex, source='native',
-                        action='defer' if defer else 'start' if reply is True else 'cancel',
+                        request_id=uuid.uuid4().hex, source='native', action=action,
                         defer_minutes=reply['defer_minutes'] if defer else 5)
                 except ValueError as error:
                     message = str(error)
+                    rejection = {'action':action, 'reason':message, 'at':time.time()}
+                    dispatch.atomic_write(marker, {**load(marker), 'rejected_answer':rejection})
+                    if not defer:
+                        if not settled():
+                            performance_window._native_prompt({**spec, 'admission_error':True}, message,
+                                                              check_answer=settled)
+                        return
                     continue
                 return
         except Exception as error:
@@ -320,17 +327,19 @@ def start(root, monitor_url, *, notices=True):
                     waiting = sorted((item for item in value['items']
                                       if item.get('decision_protocol') == 'parked.v1'),
                                      key=lambda item: (item['offered_at'],item['id']))
-                    for item in waiting:
+                    # An attempted notice never authorizes skipping to another measurement.
+                    if waiting:
+                        item = waiting[0]
                         marker = root/'operator-attention'/(item['id']+'.notice.json')
                         with (marker.parent/'update.lock').open('a') as lock:
                             fcntl.flock(lock,fcntl.LOCK_EX)
-                            if marker.exists():
-                                continue
-                            dispatch.atomic_write(marker,{'notice_attempted_at':time.time()})
-                        parked_dialog = threading.Thread(target=parked_popup,args=(item,),
-                            daemon=True,name='parked-performance-prompt')
-                        parked_dialog.start()
-                        break
+                            notify = not marker.exists()
+                            if notify:
+                                dispatch.atomic_write(marker,{'notice_attempted_at':time.time()})
+                        if notify:
+                            parked_dialog = threading.Thread(target=parked_popup,args=(item,),
+                                daemon=True,name='parked-performance-prompt')
+                            parked_dialog.start()
             except Exception as error:
                 dispatch.write_background_health(root/'operator-attention-health.json',{'error':str(error),'at':time.time()})
             stop.wait(5)

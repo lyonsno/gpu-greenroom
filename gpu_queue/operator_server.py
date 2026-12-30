@@ -238,7 +238,7 @@ function performanceWindow(j){
   const p=j.performance_window,labels={waiting:'Waiting for your confirmation',confirmed:'Confirmed; command not started',running:'Measuring',complete:'Command finished',cancelled:'Cancelled before command',failed:'Failed',interrupted:'Interrupted',unverified:'Unverified'};
   const deferred=j.status==='deferred'&&j.performance_deferral;
   const offer=j.status==='pending'&&j.performance_offer;
-  const parkedPhase=offer&&({waiting:'Waiting for your confirmation · Not holding the GPU',start:'Confirmed for next slot',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status];
+  const parkedPhase=offer&&({waiting:'Waiting for your confirmation · Not holding the GPU',queued:'Queued for confirmation',start:'Confirmed for next slot',reconfirming:'Execution changed · Fresh confirmation needed',defer:'Reminder after '+new Date(offer.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed'})[offer.status];
   const phase=j.status==='cancelled'?'Cancelled':j.performance_window_error?'Unverified: '+j.performance_window_error:parkedPhase|| (deferred?'Reminder after '+new Date(deferred.deferred_until*1000).toLocaleTimeString()+' · Other work may proceed':p?.status==='deferred'?'Awaiting fresh confirmation':p?(labels[j.performance_window_effective_status||p.status]+(j.performance_window_effective_status==='interrupted'?' · '+(j.failure_phase||j.status):'')):'Confirmation required at dispatch');
   return '<div class="meta"><strong>Performance measurement: '+esc(phase)+'</strong><br>'+esc(j.performance_window_reason)+(p?'<br>Operator wait: '+duration(p.operator_wait_seconds)+' · Command wall: '+duration(p.command_wall_seconds):'')+'</div>';
 }
@@ -459,9 +459,11 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
         raise ValueError(f"invalid view: {view}")
 
     jobs = []
+    actionable = None
     try:
         config = dispatch.policy(queue_dir)
-        positions = {path.name: index + 1 for index, (path, _) in enumerate(performance_admission.ordered(queue_dir, config))}
+        ordered, actionable = performance_admission.plan(queue_dir, config)
+        positions = {path.name: index + 1 for index, (path, _) in enumerate(ordered)}
         classification_error = None
     except (OSError, ValueError, KeyError, TypeError) as error:
         config, positions, classification_error = None, {}, str(error)
@@ -647,6 +649,12 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
     lease_payload, lease_blocker = lease_controls.observe(queue_dir)
     running_dir = queue_dir / 'running'
     running_ids = sorted(path.name for path in running_dir.iterdir()) if running_dir.is_dir() else []
+    for row in jobs:
+        offer = row.get('performance_offer')
+        if (offer and offer['status'] == 'waiting'
+                and (paused or lease_blocker or len(running_ids) > 1
+                     or actionable is None or row['job_id'] != actionable.name)):
+            offer['status'] = 'queued'
     try:
         dispatch_state={'policy':dispatch.policy(queue_dir),'last_class':dispatch.last_class(queue_dir),'error':classification_error}
     except (ValueError,OSError) as error:

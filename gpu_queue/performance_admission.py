@@ -98,29 +98,40 @@ def recover_cancellations_locked(queue):
             _cancel_locked(queue, path, offer)
 
 
-def ordered(root, config, *, prepare=False, proposed=None):
-    """Apply the existing ordering to the jobs that can actually run."""
+def plan(root, config, *, prepare=False):
+    """Return runnable jobs and the single measurement eligible for a decision."""
     paths = dispatch.pending_order(root, config)
     if config['schema'] != dispatch.PERFORMANCE_SCHEMA:
-        return [(path, None) for path in paths]
+        return [(path, None) for path in paths], None
     choices = {}
-    binding = _binding(root, config)
-    now = time.time()
+    measurements = []
     for path in paths:
         request, digest = dispatch.read_request(path / 'request.json')
         if not request.get('performance_window'):
             choices[path] = None
             continue
         offer = read_offer(path, digest=digest)
+        # A reminder keeps its place even if a later measurement qualifies for Quick.
+        measurements.append((request['submitted_at'], path, digest, offer))
+    actionable = None
+    if measurements:
+        _, path, digest, offer = min(measurements)
         decision = offer.get('decision', {}) if offer else {}
-        if decision.get('action') == 'start' and decision['admission'] == binding:
+        if decision.get('action') == 'start' and decision['admission'] == _binding(root, config):
             choices[path] = offer
-        elif path == proposed:
-            choices[path] = offer
-        elif prepare and (offer is None or decision.get('action') == 'start'
-                          or (decision.get('action') == 'defer' and decision['deferred_until'] <= now)):
-            _offer(path, digest, offer)
-    return [(path, choices[path]) for path in dispatch.pending_order(root, config, eligible=choices)]
+        elif not decision or decision.get('action') == 'start' or (
+                decision.get('action') == 'defer' and decision['deferred_until'] <= time.time()):
+            # Test the exact proposed slot without letting the offer affect ordinary fairness.
+            proposed = dispatch.pending_order(root, config, eligible=set(choices) | {path})
+            if proposed and proposed[0] == path:
+                actionable = path
+                if prepare and (offer is None or decision):
+                    _offer(path, digest, offer)
+    return [(p, choices[p]) for p in dispatch.pending_order(root, config, eligible=choices)], actionable
+
+
+def ordered(root, config, *, prepare=False):
+    return plan(root, config, prepare=prepare)[0]
 
 
 def offer_projection(root, path, config, *, digest):
@@ -173,9 +184,9 @@ def answer(queue, *, job_id, request_digest, attempt_id, request_id, action, sou
             running = list((root / 'running').iterdir())
             if queue.is_paused() or len(running) > 1 or queue._external_execution_blocked_locked():
                 raise ValueError('Measurement is not next: queue paused or external holder')
-            choices = ordered(root, config, proposed=pending)
-            if not choices or choices[0][0] != pending:
-                raise ValueError('Measurement is not next: queue paused, external holder, or earlier eligible work')
+            _, actionable = plan(root, config)
+            if actionable != pending:
+                raise ValueError('Measurement is not next: earlier work has priority. The measurement is still queued.')
             # Never block on flock while holding the short coordination lock.
             if not running:
                 probe = queue._try_execution_lock()
