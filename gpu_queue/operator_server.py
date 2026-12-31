@@ -99,7 +99,7 @@ function workerWindow(){
   const w=!a||b?.observed_at>=a.observed_at?b:a;
   if(!Number.isFinite(w?.observed_at)||Date.now()-w.observed_at*1000>=staleMs||
      w.observed_at*1000>Date.now()+1)return null;
-  if(w.phase==='idle')return w.job_id==null&&!checkingStart&&!freshness.queue.error?w:null;
+  if(w.phase==='idle')return w.job_id==null&&!checkingStart&&attentionFresh()&&!freshness.queue.error?w:null;
   return Object.hasOwn(measurementPhases,w.phase)&&typeof w.job_id==='string'&&w.job_id?w:null;
 }
 function renderAttention(){

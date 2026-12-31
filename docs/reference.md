@@ -116,9 +116,14 @@ Do not enable this arrangement with unaccounted or mixed-version callers.
 The native dialog and authenticated console show one question, bound to
 the same job, request digest and attempt. The worker offers it when the
 measurement can go next. Other eligible work can proceed until you answer.
-If another job takes the slot while you decide, keep working. The native
-prompt changes to a brief release message; the same measurement keeps its
-place and can ask again later. Closing Chrome is advice, not a process check.
+If another job takes the slot while you decide, the native prompt withdraws
+that offer. The measurement keeps its place and can ask again later.
+Closing Chrome is advice, not a process check.
+
+Each popup describes only its own job. The monitor shows the worker's
+last observed measurement window above the queue, even if a filter hides
+the running job. Check the observation time after answering in another
+window. An unverified reading is not an all-clear.
 
 **Start measurement** reserves the next available dispatch only if execution
 is free at confirmation. An intervening claim leaves the measurement queued
@@ -126,9 +131,9 @@ without accepting Start. Once accepted, later submissions cannot take that
 slot. Until pickup, the console distinguishes an accepted Start from
 execution. The worker must claim the pending request within one fresh
 operator observation (15 seconds). If pickup stalls, the monitor or the
-returning worker withdraws that permission and signals that quiet is no
-longer needed for that job. The monitor gives precedence to any active
-measurement over a previous missed pickup. The job keeps its place.
+returning worker withdraws that permission and reports the missed start.
+The monitor gives precedence to any active measurement over a previous
+missed pickup. The job keeps its place.
 Once a worker can offer it again,
 use the console for a fresh Start; there is no automatic second popup.
 This is not a timeout on work already claimed.

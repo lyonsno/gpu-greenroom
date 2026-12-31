@@ -64,6 +64,8 @@ def test_worker_notice_follows_receipt_cleanup_and_execution_unlock(tmp_path, mo
     native.side_effect = notice
     assert queue.run_one({})
     native.assert_called_once()
+    from gpu_queue.performance_admission import measurement_window
+    assert measurement_window(queue.queue_dir)['phase'] == ('unverified' if unknown else 'idle')
 
 
 def test_notification_failure_does_not_fail_or_rerun_workload(tmp_path, monkeypatch, native):

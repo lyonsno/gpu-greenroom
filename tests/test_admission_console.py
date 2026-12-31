@@ -128,6 +128,21 @@ def test_click_hides_previous_idle_while_confirmation_is_in_flight(tmp_path):
     assert 'No active measurement' not in controls and 'Checking Start' in controls
 
 
+@pytest.mark.parametrize('error', ['503 Service Unavailable', 'inconsistent job', 'expired'])
+def test_attention_failure_cannot_release_measurement(error):
+    actions = """
+filter='done';
+const now=Date.now();
+const problem=""" + json.dumps(error) + """;
+attentionError=problem==='expired'?null:problem;
+attention={items:[],valid_until:new Date(now+(problem.startsWith('503')?5000:-1)).toISOString(),
+           measurement_window:{phase:'idle',observed_at:now/1000}};
+render({jobs:[],paused:false,measurement_window:{phase:'idle',observed_at:now/1000-1}});
+"""
+    markup = _render_console(actions)['#operatorAttention']['innerHTML']
+    assert 'Measurement window unverified' in markup and 'No active measurement' not in markup
+
+
 def test_worker_window_does_not_release_on_broken_running_identity(tmp_path):
     from tests.test_performance_parking import enabled
     queue = enabled(tmp_path)

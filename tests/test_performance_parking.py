@@ -365,6 +365,38 @@ def test_cancelled_native_question_cannot_speak_for_next_window(tmp_path, monkey
         release.set()
 
 
+def test_rejection_already_superseded_does_not_open_a_popup(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    first, path = submit(queue, tmp_path/'first', performance=True)
+    second, successor = submit(queue, tmp_path/'second', performance=True)
+    assert not queue.run_one({})
+    attempt = performance_admission.read_offer(path)['attempt_id']
+    seen, threads = [], []
+    clicked = threading.Event()
+
+    def intercept(spec, message=None, *, check_answer):
+        seen.append(spec)
+        if len(seen) == 1:
+            threads.append(threading.current_thread())
+            assert queue.cancel(first.job_id)
+            assert not queue.run_one({})
+            assert performance_admission.read_offer(successor)['job_id'] == second.job_id
+            clicked.set()
+            return True
+
+    monkeypatch.setattr(performance_window, '_native_prompt', intercept)
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert clicked.wait(5)
+        threads[0].join(5)
+        assert not threads[0].is_alive()
+        marker = queue.queue_dir/'operator-attention'/('performance-offer-'+attempt+'.notice.json')
+        assert json.loads(marker.read_text())['rejected_answer']['action'] == 'start'
+        assert not any(spec.get('admission_error') for spec in seen)
+    finally:
+        stop.set()
+
+
 def test_slot_error_dialog_is_not_another_chrome_or_cancel_request(monkeypatch):
     cf = Mock()
     cf.CFStringCreateWithCString.return_value = 10

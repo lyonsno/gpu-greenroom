@@ -370,6 +370,8 @@ def start(root, monitor_url, *, notices=True):
                     rejection = {'action':action, 'reason':message, 'at':time.time()}
                     dispatch.atomic_write(marker, {**load(marker), 'rejected_answer':rejection})
                     if not defer:
+                        if rejection_settled():
+                            return
                         performance_window._native_prompt(
                             {**spec, 'admission_error':True}, message,
                             check_answer=rejection_settled)

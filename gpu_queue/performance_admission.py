@@ -202,6 +202,8 @@ def _window_locked(root):
     state = JobState.from_json((path / 'status.json').read_text())
     if request.job_id != path.name or state.job_id != path.name or state.status != JobStatus.RUNNING:
         raise ValueError('Running identity changed')
+    if any(warning.startswith('ownership_unknown:') for warning in state.warnings):
+        raise ValueError('Running process ownership unresolved')
     offer = read_offer(path)
     receipt = path / 'performance-window.json'
     if request.performance_window is None:
