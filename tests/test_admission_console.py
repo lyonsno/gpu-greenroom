@@ -71,6 +71,10 @@ def test_window_follows_worker_across_filters_and_response_orders(tmp_path, monk
         try:
             wait_until(lambda: (tmp_path/'entered').exists() or worker.done())
             assert (tmp_path/'entered').exists() and not worker.done()
+            # The child can enter before its parent publishes the launch.
+            assert performance_admission.measurement_window(queue.queue_dir)['phase'] in ('starting', 'measuring')
+            receipt = queue.queue_dir/'running'/job.job_id/'performance-window.json'
+            wait_until(lambda: worker.done() or json.loads(receipt.read_text())['workload_started'])
             # No new attention publication since native Start. Test both
             # initial paint and the previously loaded Done filter.
             active = _attention_http(queue)
