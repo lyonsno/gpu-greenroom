@@ -58,15 +58,29 @@ def test_window_follows_worker_across_filters_and_response_orders(tmp_path, monk
         return _render_console(actions)['#operatorAttention']['innerHTML']
 
     waiting = queue_snapshot(queue, 'all')
+    previous_done = queue_snapshot(queue, 'done')
     old = observe()
+    publisher = queue.queue_dir/'operator-attention.json'
+    publisher.write_text(json.dumps(old))
+    assert old['measurement_window']['phase'] == 'idle'
     performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)), source='native')
-    pickup = observe()
+    pickup = _attention_http(queue)
+    assert pickup['measurement_window']['phase'] == 'pickup'
     with ThreadPoolExecutor(max_workers=1) as pool:
         worker = pool.submit(queue.run_one, {})
         try:
             wait_until(lambda: (tmp_path/'entered').exists() or worker.done())
             assert (tmp_path/'entered').exists() and not worker.done()
-            active = observe()
+            # No new attention publication since native Start. Test both
+            # initial paint and the previously loaded Done filter.
+            active = _attention_http(queue)
+            assert json.loads(publisher.read_text()) == old
+            assert active['observed_at'] == old['observed_at']
+            assert active['measurement_window']['phase'] == 'measuring'
+            for prior in ('', 'render('+json.dumps(previous_done)+');'):
+                actions = prior+'attention='+json.dumps(active)+';renderAttention();'
+                markup = _render_console(actions)['#operatorAttention']['innerHTML']
+                assert 'No active measurement' not in markup and 'Measuring' in markup and job.job_id in markup
             filtered = queue_snapshot(queue, 'done')
             assert not filtered['jobs']
             displays = [banner(waiting, active), banner(filtered, old)]
@@ -79,8 +93,23 @@ def test_window_follows_worker_across_filters_and_response_orders(tmp_path, monk
         finally:
             (tmp_path/'release').touch()
         assert worker.result()
-    assert 'No active measurement' in banner(filtered, observe())
+    assert 'No active measurement' in banner(filtered, _attention_http(queue))
     assert 'No active measurement' in banner(queue_snapshot(queue, 'pending'), active)
+
+
+def _attention_http(queue):
+    server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(queue, 'secret', local_operator=True))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = Request(f'http://127.0.0.1:{server.server_port}/api/attention',
+                          headers={'Authorization': 'Bearer secret'})
+        with urlopen(request) as response:
+            return json.load(response)
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
 
 
 def test_click_hides_previous_idle_while_confirmation_is_in_flight(tmp_path):

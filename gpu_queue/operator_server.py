@@ -977,6 +977,10 @@ def make_handler(queue: GPUQueue | Path, token: str, *, read_only: bool = False,
                 except (OSError,ValueError,TypeError) as error:
                     self._json(HTTPStatus.SERVICE_UNAVAILABLE,{'error':str(error)})
                     return
+                # Native Start can win between attention publications. Refresh
+                # only the worker observation, never the age of cached actions.
+                from .performance_admission import measurement_window
+                value['measurement_window'] = measurement_window(root)
                 self._json(HTTPStatus.OK,value)
                 return
             self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
