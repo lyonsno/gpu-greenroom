@@ -245,6 +245,7 @@ def snapshot(root, state, monitor_url, *, now=None):
                           'kind':'smoke','status':'waiting','target_url':monitor_url+'#smoke-'+request['id']})
     return {'schema':SCHEMA,'observed_at':stamp(now),'valid_until':stamp(now if errors else now+FRESH_SECONDS),
             'monitor_url':monitor_url,'queue_dir':str(root.resolve()),
+            'measurement_window':state.get('measurement_window'),
             'queue':{'running':sum((j.get('containment_status') or j.get('status'))=='running' for j in rows),
                      'waiting':sum((j.get('containment_status') or j.get('status')) in {'pending','deferred'} for j in rows),
                      'paused':state.get('paused')},'items':items,'errors':errors}
@@ -315,6 +316,16 @@ def start(root, monitor_url, *, notices=True):
             offer = load(path/performance_admission.OFFER)
             return matches(offer) and 'decision' not in offer
 
+        def rejection_settled():
+            if stop.is_set() or shared_answer() == 'start':
+                return True
+            # A rejection is local to the displayed attempt. Do not hold
+            # the native prompt slot against a successor or its execution.
+            if performance_admission.measurement_window(root)['phase'] != 'idle':
+                return True
+            _, next_offer = performance_admission.plan(root, dispatch.policy(root))
+            return next_offer is not None and (next_offer != path or not current())
+
         def settled(*, already_open=True):
             nonlocal withdrawn
             if withdrawn:
@@ -355,13 +366,13 @@ def start(root, monitor_url, *, notices=True):
                         return
                     message = str(error)
                     if action == 'start':
-                        message += ' This Start was not accepted. You can keep using Chrome.'
+                        message += ' This Start was not accepted.'
                     rejection = {'action':action, 'reason':message, 'at':time.time()}
                     dispatch.atomic_write(marker, {**load(marker), 'rejected_answer':rejection})
                     if not defer:
                         performance_window._native_prompt(
                             {**spec, 'admission_error':True}, message,
-                            check_answer=lambda: stop.is_set() or shared_answer() == 'start')
+                            check_answer=rejection_settled)
                         return
                     continue
                 return

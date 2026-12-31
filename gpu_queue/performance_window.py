@@ -195,9 +195,8 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
         message += '\n\n' + error_message
     if spec.get('parked'):
         message = (
-            'You can keep using Chrome while you decide. Stop competing GPU activity just before Start. '
-            'Only an accepted Start asks you to keep the machine quiet until the result. '
-            'If this offer disappears before you answer, keep working.\n\n'
+            'Stop live rendering in Chrome and other competing GPU activity just before Start. '
+            'Keep it stopped during this measurement. Check Greenroom for the current window.\n\n'
             f"Job: {spec['job_id']}\nOwner: {spec.get('owner') or 'not recorded'}\n"
             f"Route: {spec['route']}\n{spec['reason']}\n\n"
             'Dismiss leaves this request in Greenroom for you to start or cancel. '
@@ -262,8 +261,8 @@ def _native_prompt(spec, error_message=None, *, check_answer=None):
                     cf.CFUserNotificationUpdate.restype = ctypes.c_int32
                     info = keep(cf.CFDictionaryCreateMutable(None, 0, None, None))
                     for name, text in (
-                            ('AlertHeader', 'Greenroom: keep working'),
-                            ('AlertMessage', f"Job {spec['job_id']} did not start. You can keep using Chrome. "
+                            ('AlertHeader', 'Greenroom: offer withdrawn'),
+                            ('AlertMessage', f"Job {spec['job_id']}: this offer was withdrawn. "
                                              "Check Greenroom for the current job status."),
                             ('DefaultButtonTitle', 'OK')):
                         cf.CFDictionarySetValue(info, key(name), string(text))
@@ -377,10 +376,10 @@ def notify_completion(job_dir, request, receipt):
                    else 'failed')
         level = 1 if outcome == 'finished' else 2
         detail = ("This job's processes have stopped. Its performance window has ended. "
-                  'Other measurements may request their own window; this does not certify GPU quietness.')
+                  'Check Greenroom for the current measurement window.')
         if phase == 'validation-invalidated' and receipt.get('execution_started') is False:
             detail = ('The measurement did not start because its inputs failed validation. '
-                      'You no longer need to keep the machine quiet for this job.')
+                      'Check Greenroom for the current measurement window.')
     path = Path(job_dir) / ('performance-completion-notice.json' if confirmed else 'performance-ownership-warning.json')
     report = {'schema': 'gpu-greenroom.performance-notification.v1', 'job_id': request.job_id,
               'owner': request.agent_id, 'route': request.route_identity or request.job_type,

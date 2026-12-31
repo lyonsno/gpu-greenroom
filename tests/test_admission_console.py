@@ -27,6 +27,85 @@ vm.createContext(context);
     return json.loads(result.stdout)
 
 
+def test_window_follows_worker_across_filters_and_response_orders(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import sys
+    from unittest.mock import Mock
+    from gpu_queue import performance_admission, performance_window
+    from gpu_queue.operator_attention import snapshot
+    from gpu_queue.models import JobRequest
+    from tests.test_cancellation import wait_until
+    from tests.test_performance_parking import answer_args, enabled
+
+    queue = enabled(tmp_path)
+    monkeypatch.setattr(performance_window, 'native_notice', Mock())
+    job = JobRequest(job_type='command', input_path='', command_cwd=str(tmp_path),
+        command_argv=[sys.executable, '-c', 'from pathlib import Path;import time;Path("entered").touch()\n'
+                      'while not Path("release").exists():time.sleep(.02)'],
+        route_identity='test/measurement', performance_window='Measure frame timing')
+    path = queue.submit(job)
+    assert not queue.run_one({})
+
+    def observe():
+        active = queue_snapshot(queue, 'active')
+        return snapshot(queue.queue_dir, active, 'http://127.0.0.1:8765/')
+
+    def banner(rows, attention):
+        actions = 'readStamp("queue",Date.now()/1000);queueAvailable=true;'
+        actions += 'attention='+json.dumps(old)+';render('+json.dumps(waiting)+');'
+        actions += 'attention='+json.dumps(attention)+';'
+        actions += 'render('+json.dumps(rows)+');'
+        return _render_console(actions)['#operatorAttention']['innerHTML']
+
+    waiting = queue_snapshot(queue, 'all')
+    old = observe()
+    performance_admission.answer(queue, **answer_args(performance_admission.read_offer(path)), source='native')
+    pickup = observe()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(queue.run_one, {})
+        try:
+            wait_until(lambda: (tmp_path/'entered').exists() or worker.done())
+            assert (tmp_path/'entered').exists() and not worker.done()
+            active = observe()
+            filtered = queue_snapshot(queue, 'done')
+            assert not filtered['jobs']
+            displays = [banner(waiting, active), banner(filtered, old)]
+            assert all('keep using Chrome' not in text and 'data-performance="start"' not in text
+                       and job.job_id in text and 'Measuring' in text for text in displays), displays
+            assert 'Waiting for worker pickup' in banner(waiting, pickup)
+            for view in ('active', 'pending', 'all', 'running', 'done', 'failed', 'cancelled'):
+                window = queue_snapshot(queue, view)['measurement_window']
+                assert window['phase'] == 'measuring' and window['job_id'] == job.job_id
+        finally:
+            (tmp_path/'release').touch()
+        assert worker.result()
+    assert 'No active measurement' in banner(filtered, observe())
+    assert 'No active measurement' in banner(queue_snapshot(queue, 'pending'), active)
+
+
+def test_click_hides_previous_idle_while_confirmation_is_in_flight(tmp_path):
+    from gpu_queue.operator_attention import snapshot
+    from tests.test_performance_parking import enabled, submit
+
+    queue = enabled(tmp_path)
+    job, _ = submit(queue, tmp_path/'measure', performance=True)
+    assert not queue.run_one({})
+    waiting = queue_snapshot(queue, 'active')
+    notice = snapshot(queue.queue_dir, waiting, 'http://127.0.0.1:8765/')
+    actions = 'attention='+json.dumps(notice)+';readStamp("queue",Date.now()/1000);queueAvailable=true;'
+    actions += 'render({...'+json.dumps(waiting)+',job_control:true});'
+    actions += 'post=async()=>new Promise(()=>{});answerPerformance('+json.dumps(job.job_id)+',"start");'
+    controls = _render_console(actions)['#operatorAttention']['innerHTML']
+    assert 'No active measurement' not in controls and 'Checking Start' in controls
+
+
+def test_worker_window_does_not_release_on_broken_running_identity(tmp_path):
+    from tests.test_performance_parking import enabled
+    queue = enabled(tmp_path)
+    (queue.queue_dir/'running'/'missing').mkdir()
+    assert queue_snapshot(queue, 'done')['measurement_window']['phase'] == 'unverified'
+
+
 @pytest.mark.parametrize('phase', ['preparing', 'runtime_identity', 'execution', 'other-view'])
 def test_missed_pickup_does_not_release_another_measurement(tmp_path, monkeypatch, phase):
     from unittest.mock import Mock
@@ -42,14 +121,19 @@ def test_missed_pickup_does_not_release_another_measurement(tmp_path, monkeypatc
     monkeypatch.setattr(performance_window, 'native_notice', Mock())
     clock = Mock(wraps=performance_admission.time)
     clock.time.return_value = started['decided_at'] + 16
-    monkeypatch.setattr(performance_admission, 'time', clock)
-    performance_admission.release_missed_pickups(queue)
+    with monkeypatch.context() as expiry:
+        expiry.setattr(performance_admission, 'time', clock)
+        performance_admission.release_missed_pickups(queue)
     state = queue_snapshot(queue, 'active')
     attention = snapshot(queue.queue_dir, state, 'http://127.0.0.1:8765/')
     state['running_job_ids'] = ['other']
+    # The worker observation covers other jobs even if the table omits them.
+    state['measurement_window'] = {
+        'phase': 'starting' if phase in ('preparing', 'runtime_identity') else 'measuring',
+        'observed_at': state['observed_at'] + .001, 'job_id':'other', 'attempt_id':'a'*32}
     if phase != 'other-view':
         state['jobs'].append(dict(state['jobs'][0], job_id='other', status='running',
-            containment_status='running', performance_offer=None, performance_startup_at=started['decided_at'],
+            containment_status='running', performance_offer=None, performance_start_accepted_at=started['decided_at'],
             performance_window=None if phase == 'preparing' else {
                 'phase':phase, 'status':'running' if phase == 'execution' else 'confirmed'}))
     actions = 'attention='+json.dumps(attention)+';readStamp("queue",Date.now()/1000);queueAvailable=true;'
@@ -57,8 +141,7 @@ def test_missed_pickup_does_not_release_another_measurement(tmp_path, monkeypatc
     banner = _render_console(actions)['#operatorAttention']['innerHTML']
     assert 'keep using Chrome' not in banner
     assert 'data-performance="start"' not in banner
-    if phase != 'other-view':
-        assert 'other' in banner
+    assert 'other' in banner
 
 
 def test_monitor_exposes_pending_pickup_and_missed_handoff(tmp_path, monkeypatch):
@@ -84,11 +167,31 @@ def test_monitor_exposes_pending_pickup_and_missed_handoff(tmp_path, monkeypatch
     monkeypatch.setattr(performance_window, 'native_notice', Mock())
     clock = Mock(wraps=performance_admission.time)
     clock.time.return_value = decision['decided_at'] + 1675
-    monkeypatch.setattr(performance_admission, 'time', clock)
-    assert queue.run_one({})
+    with monkeypatch.context() as expiry:
+        expiry.setattr(performance_admission, 'time', clock)
+        assert queue.run_one({})
     released = banner()
-    assert 'did not start' in released and 'keep using Chrome' in released
+    assert 'did not start' in released and 'keep using Chrome' not in released
+    assert 'No active measurement' in released
     assert 'data-performance="start"' not in released
+
+
+@pytest.mark.parametrize('value', [
+    None, {'phase':'idle','observed_at':1}, {'phase':'idle','observed_at':'now'},
+    {'phase':'idle','observed_at':1e12}, {'phase':'starting','job_id':None},
+    {'phase':'unverified'}, {'phase':'idle','job_id':'lost'},
+])
+def test_untrusted_window_is_not_an_all_clear(value):
+    payload = json.dumps(value)
+    result = _render_console("""
+const info=""" + payload + """;
+if(info&&!('observed_at' in info))info.observed_at=Date.now()/1000;
+attention={items:[],valid_until:new Date(Date.now()+15000).toISOString(),measurement_window:info};
+readStamp('queue',Date.now()/1000);queueAvailable=true;
+render({paused:false,jobs:[],measurement_window:info});
+""")
+    markup = result['#operatorAttention']['innerHTML']
+    assert 'Measurement window unverified' in markup and 'No active measurement' not in markup
 
 
 @pytest.mark.parametrize('receipted', [False, True])

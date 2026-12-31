@@ -332,6 +332,39 @@ def test_lost_slot_records_actual_native_failure_without_reprompting(tmp_path, m
         stop.set()
 
 
+def test_cancelled_native_question_cannot_speak_for_next_window(tmp_path, monkeypatch):
+    queue = enabled(tmp_path)
+    first, _ = submit(queue, tmp_path/'first', performance=True)
+    second, path = submit(queue, tmp_path/'second', performance=True)
+    assert not queue.run_one({})
+    seen = []
+    rejected, release = threading.Event(), threading.Event()
+
+    def intercept(spec, message=None, *, check_answer):
+        assert spec['job_id'] == first.job_id
+        if not spec.get('admission_error'):
+            assert queue.cancel(first.job_id)
+            return True  # The original click arrives after cancellation.
+        seen.append((message, check_answer))
+        rejected.set()
+        release.wait()
+
+    monkeypatch.setattr(performance_window, '_native_prompt', intercept)
+    stop = start(queue.queue_dir, 'http://127.0.0.1:8765/')
+    try:
+        assert rejected.wait(5)
+        assert not queue.run_one({})
+        message, should_close = seen[0]
+        offer = performance_admission.read_offer(path)
+        assert offer['job_id'] == second.job_id
+        performance_admission.answer(queue, **answer_args(offer), source='operator-console')
+        assert should_close(), 'the first dialog survived a different accepted Start'
+        assert 'not accepted' in message and 'Chrome' not in message
+    finally:
+        stop.set()
+        release.set()
+
+
 def test_slot_error_dialog_is_not_another_chrome_or_cancel_request(monkeypatch):
     cf = Mock()
     cf.CFStringCreateWithCString.return_value = 10
@@ -462,6 +495,7 @@ def test_pause_releases_an_unclaimed_start_once_and_requires_new_answer(tmp_path
     assert not visible_prompts(queue)
     notice.assert_called_once()
     assert job.job_id in notice.call_args.args[1] and 'did not start' in notice.call_args.args[1]
+    assert 'keep the machine quiet' not in notice.call_args.args[1]
     queue.resume(owner='test', epoch=pause['epoch'])
     assert not queue.run_one({}) and not (tmp_path/'measure').exists()
     assert visible_prompts(queue) == [job.job_id]
@@ -1244,8 +1278,9 @@ def test_only_prestart_withdrawal_updates_existing_dialog(monkeypatch, withdrawn
     if withdrawn:
         assert cf.CFUserNotificationUpdate.call_args.args[0] == 20
         labels = [call.args[1].decode() for call in cf.CFStringCreateWithCString.call_args_list]
-        assert any('keep using Chrome' in label for label in labels)
-        assert 'Start measurement' not in labels[labels.index('Greenroom: keep working'):]
+        assert all('keep using Chrome' not in label and 'keep working' not in label for label in labels)
+        assert any('first' in label and 'withdrawn' in label for label in labels)
+        assert 'Start measurement' not in labels[labels.index('Greenroom: offer withdrawn'):]
     else:
         cf.CFUserNotificationCancel.assert_called_once_with(20)
 

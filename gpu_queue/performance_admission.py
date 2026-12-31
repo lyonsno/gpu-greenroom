@@ -184,6 +184,58 @@ def starts_locked(root, *, job_id=None):
                 yield path, offer
 
 
+def _window_locked(root):
+    # The worker transfers the accepted offer from pending to running, then
+    # retires it on settlement. Never infer release from a missing question.
+    starts = list(starts_locked(root))
+    running = list((root / 'running').iterdir())
+    if len(starts) + len(running) > 1:
+        raise ValueError('Conflicting execution owners')
+    if starts:
+        path, offer = starts[0]
+        return {'phase': 'pickup', 'job_id': path.name, 'attempt_id': offer['attempt_id']}
+    if not running:
+        return {'phase': 'idle'}
+
+    path = running[0]
+    request = JobRequest.from_json((path / 'request.json').read_text())
+    state = JobState.from_json((path / 'status.json').read_text())
+    if request.job_id != path.name or state.job_id != path.name or state.status != JobStatus.RUNNING:
+        raise ValueError('Running identity changed')
+    offer = read_offer(path)
+    receipt = path / 'performance-window.json'
+    if request.performance_window is None:
+        if offer or receipt.exists():
+            raise ValueError('Unexpected performance claim')
+        return {'phase': 'idle'}
+    if offer and offer.get('decision', {}).get('action') != 'start':
+        raise ValueError('Running measurement has no accepted Start')
+    if not offer and dispatch.policy(root)['schema'] == dispatch.PERFORMANCE_SCHEMA:
+        raise ValueError('Running measurement has no worker offer')
+
+    # The runner writes execution timing, not release. Even a completed
+    # command remains in the window through process-group cleanup.
+    if offer and not receipt.exists():
+        return {'phase': 'starting', 'job_id': path.name, 'attempt_id': offer['attempt_id']}
+    report = performance_window.read_receipt(receipt, request)
+    if offer and (report.get('decision_protocol') != 'parked.v1'
+                  or report.get('attempt_id') != offer['attempt_id']):
+        raise ValueError('Measurement attempt changed')
+    phase = {'waiting': 'starting' if offer else 'confirming', 'confirmed': 'starting',
+             'running': 'measuring'}.get(report['status'], 'settling')
+    return {'phase': phase, 'job_id': path.name, 'attempt_id': report.get('attempt_id')}
+
+
+def measurement_window(root):
+    """One filter-independent observation of the worker's ownership records."""
+    try:
+        with (root / 'coordination.lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return {**_window_locked(root), 'observed_at': time.time()}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        return {'phase': 'unverified', 'error': str(error), 'observed_at': time.time()}
+
+
 def retire_starts_locked(root):
     for path, offer in starts_locked(root):
         yield _retire(path, offer)

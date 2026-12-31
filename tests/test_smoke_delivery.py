@@ -206,7 +206,7 @@ def test_linked_smoke_keeps_only_its_authorized_native_actions(tmp_path, mode, s
 const nodes=new Map();
 const stored=new Map();
 Object.defineProperty(globalThis,'sessionStorage',{configurable:true,value:{getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,String(value)),removeItem:key=>stored.delete(key)}});
-function node(key){if(!nodes.has(key))nodes.set(key,{innerHTML:'',style:{},dataset:{},querySelectorAll:()=>[],before:()=>{}});return nodes.get(key)}
+function node(key){if(!nodes.has(key))nodes.set(key,{innerHTML:'',style:{},dataset:{},contains:()=>false,querySelectorAll:()=>[],before:()=>{}});return nodes.get(key)}
 global.document={body:{dataset:{readOnly:MODE==='readonly'?'true':'false'}},activeElement:null,querySelector:node,querySelectorAll:()=>[],createElement:()=>node('created'),getElementById:()=>null};
 global.location={href:'http://127.0.0.1:8766/',search:'',hash:'',origin:'http://127.0.0.1:8766',pathname:'/'};
 """.replace('MODE', json.dumps(mode))

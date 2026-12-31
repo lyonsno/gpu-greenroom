@@ -1124,7 +1124,7 @@ class GPUQueue:
         try:
             performance_window.native_notice(
                 'Greenroom: measurement not started',
-                f'{ids} did not start. You no longer need to keep the machine quiet for this work. '
+                f'{ids} did not start. '
                 'Any retry will need a new confirmation.', 2)
             report['status'] = 'submitted'
         except Exception as error:

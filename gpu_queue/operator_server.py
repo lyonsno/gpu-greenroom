@@ -39,6 +39,7 @@ PAGE = r"""<!doctype html>
 dialog{width:480px;max-width:calc(100vw - 24px);max-height:calc(100dvh - 24px);overflow:auto;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:20px}dialog::backdrop{background:#0009}dialog h2{font:600 18px/1.3 system-ui;margin:0 0 14px}dialog p{overflow-wrap:anywhere;white-space:pre-wrap}.dialog-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:10px;margin-top:20px}
 .job-actions.actions{width:100%;text-align:left;justify-content:flex-start;align-items:center;flex-wrap:wrap}.job-actions>button{flex-shrink:0;max-width:100%;height:auto;min-height:34px;white-space:normal;overflow-wrap:normal;padding:7px 10px}.job-actions>.meta{flex:0 1 auto;min-width:0}.job-actions>label{display:flex;align-items:center;gap:6px}.job-actions input{flex-shrink:0}#requeueDialog select{display:block;width:100%;margin-top:8px;min-height:36px;font:inherit;color:var(--text);background:#25292d;border:1px solid var(--line);border-radius:4px}#requeueDialog label{display:block}
 #lease{border-left:3px solid var(--amber);border-bottom:1px solid var(--line);padding:12px 14px;margin-top:14px;font-size:14px;overflow-wrap:anywhere}#lease[hidden]{display:none}#lease strong{color:var(--amber)}#lease .lease-controls{margin-top:12px}#leaseRecoveryDialog label{display:flex;align-items:flex-start;gap:8px}#leaseRecoveryDialog input{margin-top:4px;flex-shrink:0}#leaseRecoveryDialog .meta{margin-top:12px}#queueState{overflow-wrap:anywhere}
+#operatorAttention[data-quiet="idle"]{border-color:var(--line);color:var(--muted);padding:7px 14px;margin:8px 0;font-size:14px}
 #operatorAttention{border-left:3px solid var(--amber);padding:12px 14px;margin:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}#operatorAttention h2{font:600 17px system-ui;margin:0 0 8px}#operatorAttention article{padding:10px 0;border-top:1px solid var(--line)}#operatorAttention .attention-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}#operatorAttention button{height:auto;min-height:34px}#operatorAttention input{width:76px;min-height:34px;background:var(--bg);color:var(--text);border:1px solid var(--line);font:inherit;padding:6px}#operatorAttention a{color:var(--blue)}.job-item{scroll-margin-top:110px}
 @media(max-width:760px){header{display:grid;grid-template-columns:minmax(0,1fr) repeat(3,32px);gap:6px}header h1{grid-column:1;grid-row:1}.state{grid-column:1/-1;grid-row:2}#pause{grid-column:2;grid-row:1}#resume{grid-column:3;grid-row:1}#refresh{grid-column:4;grid-row:1}}
 </style>
@@ -85,15 +86,31 @@ let jobArrivalHandled=false;
 function focusJobTarget(){if(jobArrivalHandled||!location.hash.startsWith('#job-'))return;const n=document.getElementById(location.hash.slice(1));if(n){n.scrollIntoView({block:'start'});jobArrivalHandled=true}}
 function bindAttentionLinks(){document.addEventListener('click',async event=>{const link=event.target.closest('a[href]');if(!link)return;const url=new URL(link.href);if(url.origin===location.origin&&url.hash.startsWith('#job-')){event.preventDefault();history.replaceState(null,'',url.pathname+url.search+url.hash);jobArrivalHandled=false;filter='active';await load();focusJobTarget()}})}
 function attentionFresh(){return attention&&!attentionError&&Date.now()<Date.parse(attention.valid_until)}
-let attentionMarkup=null;
+let attentionMarkup=null,checkingStart=false;
+const measurementPhases={
+  pickup:'Waiting for worker pickup. Measurement has not started.',
+  confirming:'Waiting for confirmation',starting:'Starting measurement',
+  measuring:'Measuring',settling:'Finishing. Waiting for process cleanup.'
+};
+function workerWindow(){
+  // Both feeds carry the same timestamped read under the worker lock.
+  // Neither a filtered row nor a vanished question can end a window.
+  const a=attention?.measurement_window,b=last?.measurement_window;
+  const w=!a||b?.observed_at>=a.observed_at?b:a;
+  if(!Number.isFinite(w?.observed_at)||Date.now()-w.observed_at*1000>=staleMs||
+     w.observed_at*1000>Date.now()+1)return null;
+  if(w.phase==='idle')return w.job_id==null&&!checkingStart&&!freshness.queue.error?w:null;
+  return Object.hasOwn(measurementPhases,w.phase)&&typeof w.job_id==='string'&&w.job_id?w:null;
+}
 function renderAttention(){
   let host=document.querySelector('#operatorAttention');if(!host){host=document.createElement('section');host.id='operatorAttention';host.setAttribute('aria-label','Operator attention');document.querySelector('main').prepend(host)}
   const focusDelay=host.contains(document.activeElement)?document.activeElement.dataset.delay:null;
   const fresh=attentionFresh(),disabled=!fresh||!queueAvailable||busy||!last?.job_control;
+  const windowState=workerWindow(),idle=windowState?.phase==='idle';
   const items=(attention?.items||[]).filter(item=>{
     if(item.decision_protocol!=='parked.v1')return true;
     const job=last?.jobs.find(j=>j.job_id===item.job_id);
-    return fresh&&queueAvailable&&!last?.running_job_ids?.length&&job?.status==='pending'&&job.performance_offer?.status==='waiting'
+    return idle&&fresh&&queueAvailable&&!last?.running_job_ids?.length&&job?.status==='pending'&&job.performance_offer?.status==='waiting'
       &&job.performance_offer.attempt_id===item.attempt_id&&job.request_digest===item.request_digest;
   });
   const offered=items.find(i=>i.decision_protocol==='parked.v1'&&i.web_action);
@@ -101,30 +118,33 @@ function renderAttention(){
   const displaced=fresh&&queueAvailable&&!offered&&host.dataset.offer
     &&last?.jobs.some(j=>j.status==='pending'&&['queued','waiting'].includes(j.performance_offer?.status)
       &&j.performance_offer.attempt_id===host.dataset.offer);
-  const pickup=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='pending'&&j.performance_offer?.status==='start');
-  const missed=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='pending'&&j.performance_offer?.missed_pickup);
-  // An expired confirmation describes only its own job. A filtered view
-  // can omit the current execution owner; it cannot grant a general release.
-  const active=fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='running'&&j.performance_window_reason);
-  const running=last?.running_job_ids||[];
-  const mayRelease=!active&&!pickup&&running.every(id=>last?.jobs.some(j=>j.job_id===id&&j.status==='running'&&j.consistent&&!j.record_error&&!j.performance_window_reason));
-  const handoff=active?'<p>'+esc(active.job_id)+' · '+(active.performance_window?.status==='running'?'Measuring':'Measurement window in use. Check job status.')+'</p>':
-    pickup?'<p>'+esc(pickup.job_id)+' · Waiting for worker pickup. Measurement has not started.</p>':
-    missed?'<p>'+esc(missed.job_id)+' did not start. '+(mayRelease?'You can keep using Chrome. ':'')+'A new Start is required.</p>':'';
-  host.hidden=fresh&&items.length===0&&!displaced&&!handoff;
-  const title=!fresh?'Operator attention unavailable or stale':active?'Performance window':pickup?'Start accepted':missed?'Worker missed pickup':
-    displaced&&!items.length?'No action needed':'Needs you · '+items.filter(i=>i.status==='waiting').length;
-  const markup='<h2>'+title+'</h2>'+handoff+(!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+(displaced&&!handoff&&mayRelease?'<p>That measurement is still pending. You can keep using Chrome until you choose Start.</p>':'')+items.map(item=>{
+  const missed=idle&&fresh&&queueAvailable&&last?.jobs.find(j=>j.status==='pending'&&j.performance_offer?.missed_pickup);
+  const active=windowState&&!idle;
+  const title=active?(windowState.phase==='pickup'?'Start accepted':'Performance window'):
+    checkingStart?'Performance window':
+    !fresh?'Operator attention unavailable or stale':missed?'Worker missed pickup':
+    items.length?'Needs you · '+items.filter(i=>i.status==='waiting').length:
+    displaced?'No action needed':'';
+  const detail=active?esc(windowState.job_id)+' · '+measurementPhases[windowState.phase]:
+    checkingStart?'Checking Start...':!idle?'Measurement window unverified':
+    (missed?esc(missed.job_id)+' did not start. A new Start is required. ':'')+'No active measurement';
+  host.dataset.quiet=idle&&!title?'idle':'notice';
+  const markup=(title?'<h2>'+title+'</h2>':'')+'<p style="margin:0">'+detail+
+    (windowState?' <span class="meta" id="measurementAt"></span>':'')+'</p>'+
+    (!fresh?'<p class="meta">'+esc(attentionError||'Waiting for a fresh service observation')+'</p>':'')+items.map(item=>{
     const job=last?.jobs.find(j=>j.job_id===item.job_id),p=job?.performance_window;
     const parked=item.decision_protocol==='parked.v1';
     const usable=!disabled&&item.web_action&&(parked
       ? job?.status==='pending'&&job.performance_offer?.status==='waiting'&&job.performance_offer.attempt_id===item.attempt_id&&job.request_digest===item.request_digest
       : job?.status==='running'&&p?.attempt_id===item.attempt_id);
-    const controls=item.kind==='performance-confirmation'?(item.web_action?`<p>${parked?'Keep using Chrome while you decide. Stop competing GPU activity just before Start. If this offer disappears before you answer, keep working.':'Quit Chrome or stop competing GPU activity before confirming this measurement.'}</p><div class="attention-actions"><button data-performance="start" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>▶ Start measurement</button><label>Remind in <input type="number" min="0.01" step="any" value="${esc(attentionDelays.get(item.id)||5)}" data-delay="${esc(item.id)}" aria-label="Reminder minutes"> minutes</label><button data-performance="defer" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Remind me later</button><button data-performance="cancel" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Cancel run</button></div>`:'<p class="meta">This running attempt predates shared web decisions. Answer its native prompt; an updated worker is required for web response.</p>'):item.kind==='runtime-overrun'?`<p class="meta">Owner message: ${esc(item.owner_delivery)}${item.owner_report?' · Owner reports: '+esc(item.owner_report.note):''}</p><div class="attention-actions">${item.status==='waiting'?`<button data-watch="${esc(item.id)}" ${disabled?'disabled':''}>Keep watching · dismiss popup</button>`:'<span class="meta">Watching; job remains running</span>'}${job?.pause_control?.supported?`<button data-attention-pause="${esc(item.job_id)}" ${disabled?'disabled':''}>Ⅱ Request safe pause</button>`:'<span class="meta">Pause unsupported; see job controls to contact owner</span>'}</div>`:'';
+    const controls=item.kind==='performance-confirmation'?(item.web_action?`<p>${parked?'Stop live rendering in Chrome and other competing GPU activity just before Start.':'Quit Chrome or stop competing GPU activity before confirming this measurement.'}</p><div class="attention-actions"><button data-performance="start" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>▶ Start measurement</button><label>Remind in <input type="number" min="0.01" step="any" value="${esc(attentionDelays.get(item.id)||5)}" data-delay="${esc(item.id)}" aria-label="Reminder minutes"> minutes</label><button data-performance="defer" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Remind me later</button><button data-performance="cancel" data-job="${esc(item.job_id)}" ${usable?'':'disabled'}>Cancel run</button></div>`:'<p class="meta">This running attempt predates shared web decisions. Answer its native prompt; an updated worker is required for web response.</p>'):item.kind==='runtime-overrun'?`<p class="meta">Owner message: ${esc(item.owner_delivery)}${item.owner_report?' · Owner reports: '+esc(item.owner_report.note):''}</p><div class="attention-actions">${item.status==='waiting'?`<button data-watch="${esc(item.id)}" ${disabled?'disabled':''}>Keep watching · dismiss popup</button>`:'<span class="meta">Watching; job remains running</span>'}${job?.pause_control?.supported?`<button data-attention-pause="${esc(item.job_id)}" ${disabled?'disabled':''}>Ⅱ Request safe pause</button>`:'<span class="meta">Pause unsupported; see job controls to contact owner</span>'}</div>`:'';
     return `<article id="attention-${esc(item.id)}"><strong>${esc(item.title)}</strong>${item.agent_id?'<div class="meta">'+esc(document.body.dataset.identityLabel||'Agent')+': '+esc(item.agent_id)+' · '+esc(item.job_id)+'</div>':''}<p>${esc(item.summary||'')}</p>${controls}<div class="attention-actions"><a href="${esc(item.target_url)}">${item.kind==='smoke'?'Open request':'View job and controls'}</a></div></article>`;
   }).join('');
-  if(markup===attentionMarkup)return;
-  host.innerHTML=markup;attentionMarkup=markup;
+  const changed=markup!==attentionMarkup;
+  if(changed){host.innerHTML=markup;attentionMarkup=markup}
+  const stamp=document.querySelector('#measurementAt');
+  if(stamp&&windowState)stamp.textContent='· as of '+new Date(windowState.observed_at*1000).toLocaleTimeString();
+  if(!changed)return;
   host.querySelectorAll('[data-delay]').forEach(n=>n.oninput=()=>attentionDelays.set(n.dataset.delay,n.value));
   host.querySelectorAll('[data-performance]').forEach(n=>n.onclick=()=>answerPerformance(n.dataset.job,n.dataset.performance));
   host.querySelectorAll('[data-watch]').forEach(n=>n.onclick=async()=>{try{await post('/api/attention-acknowledge',{item_id:n.dataset.watch});await loadAttention()}catch(e){err(e.message)}});
@@ -139,7 +159,11 @@ async function answerPerformance(id,action){
   const answer={job_id:id,request_digest:job.request_digest,attempt_id:item.attempt_id,action,defer_minutes:minutes};
   const parked=item.decision_protocol==='parked.v1';
   if(parked&&(job.performance_offer?.status!=='waiting'||job.performance_offer.attempt_id!==item.attempt_id||job.request_digest!==item.request_digest))return;
-  try{await post(parked?'/api/performance-offer':'/api/performance-decision',parked?answer:{...answer,expected_started_at:job.started_at});await loadAttention()}catch(e){err(e.message)}
+  if(action==='start'){checkingStart=true;renderAttention()}
+  try{await post(parked?'/api/performance-offer':'/api/performance-decision',parked?answer:{...answer,expected_started_at:job.started_at})}
+  catch(e){err(e.message)}
+  finally{checkingStart=false;renderAttention()}
+  await loadAttention()
 }
 async function pauseAttention(id,itemId){
   if(!attentionFresh()||!queueAvailable||busy||!itemId)return;
@@ -293,7 +317,7 @@ function askLeaseRecovery(blocker){
 function render(s){
   last=s;
   // Reconcile an older attention response on the same paint as the queue.
-  if(attention)renderAttention();
+  renderAttention();
   if(draggedJob)return;
   const external=s.execution_admission?.state==='external_lease',unknown=s.execution_admission?.state==='unknown';
   const state=unknown?'Dispatch blocked; lease state unknown':external?'External workload blocks starts'+(s.paused?' · Queue paused':''):s.admission_state==='paused_running'?'Paused; work still running':s.paused?'Paused; no queued job running':'Queue starts enabled';
@@ -733,6 +757,7 @@ def queue_snapshot(queue: GPUQueue | Path, view: str = "all", *, read_only: bool
         admission_state = 'not_paused'
     return {
         "schema": "gpu-greenroom.operator-snapshot.v1",
+        "measurement_window": performance_admission.measurement_window(queue_dir),
         "view": view,
         "read_only": read_only,
         "observed_at": time.time(),
