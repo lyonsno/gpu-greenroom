@@ -271,6 +271,10 @@ durable versus volatile output paths, lease claim and expiry, dead and
 live PID handling, duplicate and concurrent bumps, release/grant races,
 handoff identity binding, and wait wakeup races.
 
+---
+
+[Report bugs in GitHub Issues](https://github.com/lyonsno/gpu-greenroom/issues). Complaints regarding correct operation may be directed to [complaints@basinmaintenance.org](mailto:complaints@basinmaintenance.org?subject=gpu-greenroom).
+
 ## License
 
 MIT.
